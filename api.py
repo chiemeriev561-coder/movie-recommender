@@ -558,6 +558,31 @@ class FeaturedResponse(BaseModel):
 class TrailerResponse(BaseModel):
     youtube_key: str
 
+class MovieDetailsResponse(BaseModel):
+    id: int
+    name: str
+    original_title: Optional[str] = None
+    tagline: Optional[str] = None
+    overview: Optional[str] = None
+    release_date: Optional[str] = None
+    year: int = 0
+    runtime: Optional[int] = None
+    status: Optional[str] = None
+    genres: List[str] = Field(default_factory=list)
+    rating: float = 0.0
+    vote_count: int = 0
+    popularity: float = 0.0
+    budget: Optional[int] = None
+    revenue: Optional[int] = None
+    poster_url: Optional[str] = None
+    backdrop_url: Optional[str] = None
+    trailer_youtube_key: Optional[str] = None
+    credits: Optional[Dict[str, Any]] = None
+    streaming_providers: Optional[Dict[str, Any]] = None
+    recommendations: List[MovieResponse] = Field(default_factory=list)
+    stream_url: Optional[str] = None
+    fallback_stream_url: Optional[str] = None
+
 class StreamResponse(BaseModel):
     movie_id: str
     stream_url: str
@@ -1396,6 +1421,70 @@ class EpisodeStreamResponse(BaseModel):
     fallback_provider: Optional[str] = None
 
 
+class TVFavoriteRequest(BaseModel):
+    id: int = Field(..., ge=1)
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+class TVRecommendationItem(BaseModel):
+    series: TVSeriesResponse
+    similarity_score: float
+    match_reason: str
+
+
+class TVRecommendationsResponse(BaseModel):
+    recommendations: List[TVRecommendationItem]
+    based_on: Dict[str, Any]
+    total_available: int
+
+
+def get_user_tv_favorites(user_ip: str) -> List[Dict[str, Any]]:
+    """Get favorite TV series entries ({id, name}) for a specific user IP."""
+    return cache.get(f"tv_favs_{user_ip}", [])
+
+
+def add_user_tv_favorite(user_ip: str, series_id: int, name: str) -> bool:
+    """Add a favorite TV series for a specific user IP. Returns True if newly added."""
+    clean_name = name.strip()
+    with _get_user_state_lock(user_ip):
+        favs = list(get_user_tv_favorites(user_ip))
+        if any(item.get("id") == series_id for item in favs):
+            return False
+        favs.append({"id": series_id, "name": clean_name})
+        cache.set(f"tv_favs_{user_ip}", favs, expire=86400 * 30)
+        return True
+
+
+def remove_user_tv_favorite(user_ip: str, series_id: Optional[int] = None, name: Optional[str] = None) -> bool:
+    """Remove a favorite TV series by ID or name (case-insensitive)."""
+    norm_name = name.strip().lower() if name else None
+    with _get_user_state_lock(user_ip):
+        favs = list(get_user_tv_favorites(user_ip))
+        updated = [
+            item for item in favs
+            if not (
+                (series_id is not None and item.get("id") == series_id)
+                or (norm_name is not None and str(item.get("name", "")).strip().lower() == norm_name)
+            )
+        ]
+        if len(updated) == len(favs):
+            return False
+        cache.set(f"tv_favs_{user_ip}", updated, expire=86400 * 30)
+        return True
+
+
+async def async_get_user_tv_favorites(user_ip: str) -> List[Dict[str, Any]]:
+    return await asyncio.to_thread(get_user_tv_favorites, user_ip)
+
+
+async def async_add_user_tv_favorite(user_ip: str, series_id: int, name: str) -> bool:
+    return await asyncio.to_thread(add_user_tv_favorite, user_ip, series_id, name)
+
+
+async def async_remove_user_tv_favorite(user_ip: str, series_id: Optional[int] = None, name: Optional[str] = None) -> bool:
+    return await asyncio.to_thread(remove_user_tv_favorite, user_ip, series_id, name)
+
+
 def _tmdb_image(path: Optional[str], size: str = "w500") -> Optional[str]:
     return f"https://image.tmdb.org/t/p/{size}{path}" if path else None
 
@@ -1550,6 +1639,412 @@ async def search_tv_series(
     payload = {"search_results": results, "recommendations": [], "total_results": data.get("total_results", len(results)), "source": "TMDB"}
     await cache_set(cache_key, payload, expire=3600)
     return payload
+
+
+def _extract_creator_names(raw_creators: Any) -> Set[str]:
+    names: Set[str] = set()
+    for item in raw_creators or []:
+        if isinstance(item, dict) and item.get("name"):
+            names.add(str(item["name"]).strip().lower())
+        elif isinstance(item, str) and item.strip():
+            names.add(item.strip().lower())
+    return names
+
+
+def compute_tv_similarity(
+    seed_features: Dict[str, Any],
+    candidate_features: Dict[str, Any],
+    candidate_rating: float = 0.0,
+) -> tuple[float, str]:
+    """Compute content similarity between a seed TV series and a candidate using get_tv_features()."""
+    seed_genres = {str(g).lower() for g in seed_features.get("genres", set()) if g}
+    cand_genres = {str(g).lower() for g in candidate_features.get("genres", set()) if g}
+    if seed_genres and cand_genres:
+        genre_sim = len(seed_genres & cand_genres) / len(seed_genres | cand_genres)
+    else:
+        genre_sim = 0.0
+
+    seed_actors = {str(a).lower() for a in seed_features.get("actors", set()) if a}
+    cand_actors = {str(a).lower() for a in candidate_features.get("actors", set()) if a}
+    actor_sim = (len(seed_actors & cand_actors) / len(seed_actors | cand_actors)) if (seed_actors and cand_actors) else 0.0
+
+    seed_creators = _extract_creator_names(seed_features.get("director"))
+    cand_creators = _extract_creator_names(candidate_features.get("director"))
+    creator_sim = (len(seed_creators & cand_creators) / len(seed_creators | cand_creators)) if (seed_creators and cand_creators) else 0.0
+
+    seed_year = seed_features.get("year") or 0
+    cand_year = candidate_features.get("year") or 0
+    year_sim = max(0.0, 1.0 - abs(seed_year - cand_year) / 30.0) if (seed_year and cand_year) else 0.5
+
+    rating_sim = min(1.0, max(0.0, float(candidate_rating or 0.0) / 10.0))
+
+    # Allocate weight dynamically to available metadata so summary-only TMDB candidates remain comparable.
+    if seed_actors or seed_creators:
+        score = (genre_sim * 0.50) + (actor_sim * 0.15) + (creator_sim * 0.15) + (year_sim * 0.10) + (rating_sim * 0.10)
+    else:
+        score = (genre_sim * 0.65) + (year_sim * 0.20) + (rating_sim * 0.15)
+
+    reasons = []
+    overlap_genres = sorted(seed_genres & cand_genres)
+    if overlap_genres:
+        reasons.append(f"Shared genres ({', '.join(g.title() for g in overlap_genres[:2])})")
+    if seed_creators & cand_creators:
+        reasons.append("Same creator")
+    if seed_actors & cand_actors:
+        reasons.append("Shared cast")
+    if not reasons:
+        reasons.append("TMDB & TV attribute match")
+    return round(score, 4), "; ".join(reasons)
+
+
+def _format_tv_candidate(item: Dict[str, Any]) -> Dict[str, Any]:
+    summary = _format_tv_summary(item)
+    summary["tmdb_popularity"] = float(item.get("popularity") or 0.0)
+    summary["tmdb_rank"] = int(item.get("vote_count") or 0)
+    return summary
+
+
+async def _fetch_tv_seed_with_details(series_id: int) -> Optional[Dict[str, Any]]:
+    cache_key = f"tv-details:v2:{series_id}"
+    cached = await cache_get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        data = await _tmdb_tv_get(f"/tv/{series_id}", {"append_to_response": "credits,watch/providers"})
+        formatted = _format_tv_summary(data, include_details=True)
+        await cache_set(cache_key, formatted, expire=86400)
+        return formatted
+    except HTTPException:
+        return None
+
+
+@app.get("/api/tv/favorites", response_model=List[TVSeriesResponse])
+@limiter.limit("20/minute")
+async def get_tv_favorites(request: Request):
+    user_ip = get_client_ip(request)
+    favs = await async_get_user_tv_favorites(user_ip)
+    if not favs:
+        return []
+    if not TMDB_API_KEY:
+        return [TVSeriesResponse(id=item["id"], name=item["name"]) for item in favs]
+    details = await asyncio.gather(
+        *(_fetch_tv_seed_with_details(item["id"]) for item in favs[:20]),
+        return_exceptions=True,
+    )
+    results = []
+    for item, detail in zip(favs[:20], details):
+        if isinstance(detail, dict):
+            results.append(TVSeriesResponse(**detail))
+        else:
+            results.append(TVSeriesResponse(id=item["id"], name=item["name"]))
+    return results
+
+
+@app.post("/api/tv/favorites", response_model=Dict[str, str])
+@limiter.limit("15/minute")
+async def add_tv_favorite(request: Request, favorite: TVFavoriteRequest):
+    user_ip = get_client_ip(request)
+    added = await async_add_user_tv_favorite(user_ip, favorite.id, favorite.name)
+    return {"message": "Added TV series to favorites" if added else "Already in TV favorites"}
+
+
+@app.delete("/api/tv/favorites", response_model=Dict[str, str])
+@limiter.limit("15/minute")
+async def delete_tv_favorite(
+    request: Request,
+    series_id: Optional[int] = Query(None, ge=1),
+    name: Optional[str] = Query(None),
+    favorite: Optional[TVFavoriteRequest] = None,
+):
+    if favorite is not None:
+        series_id = favorite.id
+        name = favorite.name
+    if series_id is None and (not name or not name.strip()):
+        raise HTTPException(status_code=422, detail="series_id or name is required")
+    user_ip = get_client_ip(request)
+    removed = await async_remove_user_tv_favorite(user_ip, series_id=series_id, name=name)
+    if not removed:
+        raise HTTPException(status_code=404, detail="TV series not found in favorites")
+    return {"message": "Removed TV series from favorites"}
+
+
+@app.get("/api/tv/recommendations/hybrid", response_model=TVRecommendationsResponse)
+@limiter.limit("20/minute")
+async def get_hybrid_tv_recommendations(
+    request: Request,
+    series_id: Optional[int] = Query(None, ge=1, description="Seed TMDB TV series ID"),
+    genres: Optional[str] = Query(None, description="Comma-separated TV genre names"),
+    year_min: Optional[int] = Query(None, ge=1900, le=2100),
+    year_max: Optional[int] = Query(None, ge=1900, le=2100),
+    rating_min: Optional[float] = Query(None, ge=0.0, le=10.0),
+    limit: int = Query(10, ge=1, le=30),
+    tmdb_weight: float = Query(0.4, ge=0.0, le=1.0),
+    content_weight: float = Query(0.6, ge=0.0, le=1.0),
+):
+    """Hybrid TV recommendations blending TMDB signals with get_tv_features() similarity."""
+    if year_min is not None and year_max is not None and year_min > year_max:
+        raise HTTPException(status_code=422, detail="year_min cannot be greater than year_max")
+    if not TMDB_API_KEY:
+        raise HTTPException(status_code=503, detail="TMDB integration is not configured")
+
+    user_ip = get_client_ip(request)
+    user_favs = await async_get_user_tv_favorites(user_ip)
+    genre_list = [g.strip() for g in genres.split(",") if g.strip()] if genres else []
+    genre_ids = [GENRE_NAME_TO_TV_ID[g.lower()] for g in genre_list if g.lower() in GENRE_NAME_TO_TV_ID]
+
+    cache_key = indexed_cache_key("tv-hybrid-recommendations", {
+        "series_id": series_id,
+        "genres": genre_list,
+        "genre_ids": genre_ids,
+        "year_min": year_min,
+        "year_max": year_max,
+        "rating_min": rating_min,
+        "limit": limit,
+        "tmdb_weight": tmdb_weight,
+        "content_weight": content_weight,
+        "fav_ids": sorted(item["id"] for item in user_favs),
+    })
+    cached = await cache_get(cache_key)
+    if cached is not None:
+        return TVRecommendationsResponse.model_validate(cached)
+
+    if genre_list and not genre_ids:
+        return TVRecommendationsResponse(
+            recommendations=[],
+            based_on={"series_id": series_id, "genres": genre_list, "favorites_count": len(user_favs)},
+            total_available=0,
+        )
+
+    discover_params: Dict[str, Any] = {"page": 1, "sort_by": "popularity.desc", "include_adult": False}
+    if genre_ids:
+        discover_params["with_genres"] = ",".join(map(str, genre_ids))
+    if year_min:
+        discover_params["first_air_date.gte"] = f"{year_min}-01-01"
+    if year_max:
+        discover_params["first_air_date.lte"] = f"{year_max}-12-31"
+    if rating_min is not None:
+        discover_params["vote_average.gte"] = rating_min
+
+    coros: List[Any] = [_tmdb_tv_get("/discover/tv", discover_params)]
+    seed_ids: List[int] = [series_id] if series_id is not None else [item["id"] for item in user_favs[:3]]
+    for sid in seed_ids:
+        coros.append(_fetch_tv_seed_with_details(sid))
+        coros.append(_tmdb_tv_get(f"/tv/{sid}/recommendations", {"page": 1}))
+        coros.append(_tmdb_tv_get(f"/tv/{sid}/similar", {"page": 1}))
+
+    gathered = await asyncio.gather(*coros, return_exceptions=True)
+    discover_resp = gathered[0]
+    raw_candidates: List[Dict[str, Any]] = []
+    if isinstance(discover_resp, dict):
+        raw_candidates.extend(discover_resp.get("results", []))
+
+    seed_feature_sets: List[Dict[str, Any]] = []
+    idx = 1
+    for _sid in seed_ids:
+        seed_detail = gathered[idx]
+        rec_resp = gathered[idx + 1]
+        sim_resp = gathered[idx + 2]
+        idx += 3
+        if isinstance(seed_detail, dict):
+            seed_feature_sets.append(get_tv_features(seed_detail))
+        if isinstance(rec_resp, dict):
+            raw_candidates.extend(rec_resp.get("results", []))
+        if isinstance(sim_resp, dict):
+            raw_candidates.extend(sim_resp.get("results", []))
+
+    excluded_ids = set(seed_ids) | {item["id"] for item in user_favs}
+    unique_candidates: Dict[int, Dict[str, Any]] = {}
+    for raw in raw_candidates:
+        cid = raw.get("id")
+        if not cid or cid in excluded_ids or cid in unique_candidates:
+            continue
+        unique_candidates[cid] = _format_tv_candidate(raw)
+
+    scored_items: List[Dict[str, Any]] = []
+    for cand in unique_candidates.values():
+        cand_features = get_tv_features(cand)
+        if seed_feature_sets:
+            best_content_score = -1.0
+            best_reason = "TV attribute match"
+            for s_feat in seed_feature_sets:
+                c_score, c_reason = compute_tv_similarity(s_feat, cand_features, cand.get("rating", 0.0))
+                if c_score > best_content_score:
+                    best_content_score = c_score
+                    best_reason = c_reason
+        else:
+            best_content_score = round(min(1.0, float(cand.get("rating", 0.0)) / 10.0), 4)
+            best_reason = "Rating & popularity pick"
+
+        pop = cand.get("tmdb_popularity", 0.0)
+        tmdb_score = min(1.0, math.log(pop + 1) / math.log(1000)) if pop > 0 else 0.0
+        votes = cand.get("tmdb_rank", 0)
+        if votes > 0:
+            tmdb_score = (tmdb_score + min(1.0, math.log(votes + 1) / math.log(10000))) / 2
+
+        hybrid_score = round((tmdb_score * tmdb_weight) + (best_content_score * content_weight), 4)
+        scored_items.append({
+            "series": cand,
+            "similarity_score": hybrid_score,
+            "match_reason": f"Hybrid: TMDB {tmdb_score:.2f} + Content {best_content_score:.2f} ({best_reason})",
+        })
+
+    scored_items.sort(
+        key=lambda x: (x["similarity_score"], x["series"].get("rating", 0.0), x["series"].get("tmdb_popularity", 0.0)),
+        reverse=True,
+    )
+
+    response = TVRecommendationsResponse(
+        recommendations=[
+            TVRecommendationItem(
+                series=TVSeriesResponse(**item["series"]),
+                similarity_score=item["similarity_score"],
+                match_reason=item["match_reason"],
+            )
+            for item in scored_items[:limit]
+        ],
+        based_on={
+            "series_id": series_id,
+            "genres": genre_list,
+            "year_range": {"min": year_min, "max": year_max},
+            "rating_min": rating_min,
+            "weights": {"tmdb": tmdb_weight, "content": content_weight},
+            "favorites_count": len(user_favs),
+        },
+        total_available=len(scored_items),
+    )
+    await cache_set(cache_key, response.model_dump(), expire=1800)
+    return response
+
+
+@app.get("/api/tv/recommendations/personalized", response_model=TVRecommendationsResponse)
+@limiter.limit("20/minute")
+async def get_personalized_tv_recommendations(
+    request: Request,
+    limit: int = Query(10, ge=1, le=30),
+    include_viewed: bool = Query(False, description="Include TV series already in user's TV favorites"),
+):
+    """Personalized TV recommendations scored from the user's TV favorites via get_tv_features()."""
+    if not TMDB_API_KEY:
+        raise HTTPException(status_code=503, detail="TMDB integration is not configured")
+
+    user_ip = get_client_ip(request)
+    user_favs = await async_get_user_tv_favorites(user_ip)
+
+    if not user_favs:
+        fallback_key = f"tv_personalized_no_favs_{limit}_v1"
+        cached_fallback = await cache_get(fallback_key)
+        if cached_fallback is not None:
+            return TVRecommendationsResponse.model_validate(cached_fallback)
+        top_tv = await _tmdb_tv_get("/tv/top_rated", {"page": 1})
+        items = []
+        for raw in top_tv.get("results", [])[:limit]:
+            formatted = _format_tv_summary(raw)
+            items.append(TVRecommendationItem(
+                series=TVSeriesResponse(**formatted),
+                similarity_score=round(float(formatted.get("rating", 0.0)) / 10.0, 4),
+                match_reason="Popular on TMDB (no TV favorites yet)",
+            ))
+        resp = TVRecommendationsResponse(
+            recommendations=items,
+            based_on={"source": "tmdb_popular", "favorites_count": 0},
+            total_available=len(items),
+        )
+        await cache_set(fallback_key, resp.model_dump(), expire=1800)
+        return resp
+
+    sorted_favs = sorted(user_favs, key=lambda item: (str(item.get("name", "")).lower(), item["id"]))
+    cache_key = indexed_cache_key("tv-personalized-recommendations", {
+        "fav_ids": [item["id"] for item in sorted_favs],
+        "limit": limit,
+        "include_viewed": include_viewed,
+    })
+    cached = await cache_get(cache_key)
+    if cached is not None:
+        return TVRecommendationsResponse.model_validate(cached)
+
+    seed_tasks = []
+    for fav in sorted_favs[:5]:
+        sid = fav["id"]
+        seed_tasks.append(_fetch_tv_seed_with_details(sid))
+        seed_tasks.append(_tmdb_tv_get(f"/tv/{sid}/recommendations", {"page": 1}))
+        seed_tasks.append(_tmdb_tv_get(f"/tv/{sid}/similar", {"page": 1}))
+
+    gathered = await asyncio.gather(*seed_tasks, return_exceptions=True)
+    seed_feature_sets: List[tuple[str, Dict[str, Any]]] = []
+    raw_candidates: List[Dict[str, Any]] = []
+    fav_id_set = {item["id"] for item in user_favs}
+
+    for i in range(0, len(gathered), 3):
+        detail = gathered[i]
+        rec_resp = gathered[i + 1]
+        sim_resp = gathered[i + 2]
+        if isinstance(detail, dict):
+            seed_feature_sets.append((detail.get("name", ""), get_tv_features(detail)))
+            if include_viewed:
+                raw_candidates.append(detail)
+        if isinstance(rec_resp, dict):
+            raw_candidates.extend(rec_resp.get("results", []))
+        if isinstance(sim_resp, dict):
+            raw_candidates.extend(sim_resp.get("results", []))
+
+    if not raw_candidates:
+        discover_resp = await _tmdb_tv_get("/discover/tv", {"page": 1, "sort_by": "popularity.desc"})
+        raw_candidates.extend(discover_resp.get("results", []))
+
+    unique_candidates: Dict[int, Dict[str, Any]] = {}
+    for raw in raw_candidates:
+        cid = raw.get("id")
+        if not cid or cid in unique_candidates:
+            continue
+        if not include_viewed and cid in fav_id_set:
+            continue
+        unique_candidates[cid] = _format_tv_candidate(raw)
+
+    scored_items: List[Dict[str, Any]] = []
+    for cid, cand in unique_candidates.items():
+        if include_viewed and cid in fav_id_set:
+            score, reason = 1.0, "Already in your TV favorites"
+        elif seed_feature_sets:
+            cand_features = get_tv_features(cand)
+            score = -1.0
+            reason = "TV attribute match"
+            for fav_name, s_feat in seed_feature_sets:
+                s_score, s_reason = compute_tv_similarity(s_feat, cand_features, cand.get("rating", 0.0))
+                if s_score > score:
+                    score = s_score
+                    reason = f"{s_reason} (similar to '{fav_name}')" if fav_name else s_reason
+        else:
+            score = round(min(1.0, float(cand.get("rating", 0.0)) / 10.0), 4)
+            reason = "TMDB recommendation"
+        scored_items.append({
+            "series": cand,
+            "similarity_score": round(score, 4),
+            "match_reason": reason,
+        })
+
+    scored_items.sort(
+        key=lambda x: (x["similarity_score"], x["series"].get("rating", 0.0), x["series"].get("tmdb_popularity", 0.0)),
+        reverse=True,
+    )
+
+    response = TVRecommendationsResponse(
+        recommendations=[
+            TVRecommendationItem(
+                series=TVSeriesResponse(**item["series"]),
+                similarity_score=item["similarity_score"],
+                match_reason=item["match_reason"],
+            )
+            for item in scored_items[:limit]
+        ],
+        based_on={
+            "source": "hybrid_tv_tmdb_content",
+            "favorites_count": len(user_favs),
+            "candidate_pool_size": len(unique_candidates),
+        },
+        total_available=len(scored_items),
+    )
+    await cache_set(cache_key, response.model_dump(), expire=1800)
+    return response
 
 
 @app.get("/api/tv/{series_id}", response_model=TVSeriesResponse)
@@ -2250,6 +2745,98 @@ async def get_top_movies(request: Request, limit: int = Query(10, ge=1, le=50)):
     await cache_set(cache_key, top_movies, expire=3600)
 
     return [MovieResponse(**m) for m in top_movies]
+
+@app.get("/api/movies/{movie_id}", response_model=MovieDetailsResponse)
+@limiter.limit("30/minute")
+async def get_movie_details_by_id(request: Request, movie_id: int = Path(..., ge=1)):
+    """Fetch aggregated movie details (metadata, credits, trailer, watch providers, recommendations)."""
+    if not TMDB_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TMDB integration is not configured"
+        )
+
+    cache_key = f"movie-details:v1:{movie_id}"
+    cached = await cache_get(cache_key)
+    if cached is not None:
+        return MovieDetailsResponse.model_validate(cached)
+
+    async def _fetch():
+        try:
+            async with tmdb_client_session(timeout=10.0) as client:
+                response = await client.get(
+                    f"https://api.themoviedb.org/3/movie/{movie_id}",
+                    params={
+                        "api_key": TMDB_API_KEY,
+                        "append_to_response": "credits,videos,watch/providers,recommendations",
+                    },
+                )
+        except httpx.RequestError:
+            logger.exception("Failed to reach TMDB movie details endpoint for movie_id=%s", movie_id)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch movie details from TMDB"
+            )
+
+        if response.status_code == status.HTTP_404_NOT_FOUND:
+            raise HTTPException(status_code=404, detail="Movie not found on TMDB")
+
+        if response.status_code != status.HTTP_200_OK:
+            logger.warning("TMDB movie details returned %s for movie_id=%s", response.status_code, movie_id)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch movie details from TMDB"
+            )
+
+        try:
+            data = response.json()
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Invalid movie details response from TMDB"
+            )
+
+        credits = data.get("credits") or {}
+        videos = (data.get("videos") or {}).get("results", [])
+        trailer = select_tmdb_trailer(videos)
+        rec_results = (data.get("recommendations") or {}).get("results", [])[:10]
+        formatted_recs = [_format_tmdb_movie_entry(r) for r in rec_results]
+
+        payload = MovieDetailsResponse(
+            id=data.get("id") or movie_id,
+            name=data.get("title") or "",
+            original_title=data.get("original_title"),
+            tagline=data.get("tagline") or None,
+            overview=data.get("overview"),
+            release_date=data.get("release_date") or None,
+            year=_parse_release_year(data.get("release_date")),
+            runtime=data.get("runtime"),
+            status=data.get("status"),
+            genres=[str(g.get("name")) for g in data.get("genres", []) if isinstance(g, dict) and g.get("name")],
+            rating=round(float(data.get("vote_average") or 0.0), 1),
+            vote_count=int(data.get("vote_count") or 0),
+            popularity=float(data.get("popularity") or 0.0),
+            budget=data.get("budget"),
+            revenue=data.get("revenue"),
+            poster_url=_tmdb_image(data.get("poster_path")),
+            backdrop_url=_tmdb_image(data.get("backdrop_path"), "w1280"),
+            trailer_youtube_key=trailer["key"] if trailer else None,
+            credits={
+                "cast": credits.get("cast", [])[:20],
+                "crew": credits.get("crew", [])[:20],
+            },
+            streaming_providers=(data.get("watch/providers") or {}).get("results", {}),
+            recommendations=[MovieResponse(**m) for m in formatted_recs],
+            stream_url=f"https://vidlink.pro/movie/{movie_id}",
+            fallback_stream_url=f"https://nontongo.win/movie/{movie_id}",
+        )
+        dumped = payload.model_dump()
+        await cache_set(cache_key, dumped, expire=86400)
+        return dumped
+
+    result = await coalesced_tmdb_call(cache_key, _fetch)
+    return MovieDetailsResponse.model_validate(result)
+
 
 @app.get("/api/movies/{movie_id}/trailer", response_model=TrailerResponse)
 @limiter.limit("20/minute")
