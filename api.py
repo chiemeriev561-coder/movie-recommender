@@ -5,11 +5,13 @@ FastAPI application exposing movie recommendation functionality as REST endpoint
 
 import os
 import sys
-from pathlib import Path
+from pathlib import Path as FilePath
+import re
+import threading
 
 # Ensure local site packages / snap packages are discoverable
 snap_dist_packages = "/home/victor/snap/antigravity-cli/common/local/lib/python3.14/dist-packages"
-if Path(snap_dist_packages).is_dir() and snap_dist_packages not in sys.path:
+if FilePath(snap_dist_packages).is_dir() and snap_dist_packages not in sys.path:
     sys.path.insert(0, snap_dist_packages)
 
 import logging
@@ -19,15 +21,13 @@ import json
 import httpx
 import math
 from contextlib import asynccontextmanager
-from typing import List, Optional, Dict, Any, Set
+from typing import List, Optional, Dict, Any, Set, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Path, status, Response
 from fastapi.exceptions import HTTPException as FastAPIHTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from dotenv import load_dotenv
 
@@ -51,8 +51,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+def get_client_ip(request: Request) -> str:
+    """Resolve client IP from forwarding headers when present, else socket peer."""
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        first_ip = forwarded_for.split(",", 1)[0].strip()
+        if first_ip:
+            return first_ip
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip and real_ip.strip():
+        return real_ip.strip()
+    return request.client.host if request.client else "unknown"
+
+
 # Initialize Limiter for rate limiting
-limiter = Limiter(key_func=get_remote_address)
+limiter = Limiter(key_func=get_client_ip)
 
 # Import the existing movie recommender functionality (robust to import contexts)
 try:
@@ -69,9 +82,7 @@ except Exception:
     # import context doesn't include the repository root on sys.path.
     import importlib.util
     import sys
-    from pathlib import Path
-
-    module_path = Path(__file__).parent / "movie_recommender.py"
+    module_path = FilePath(__file__).parent / "movie_recommender.py"
     if module_path.exists():
         spec = importlib.util.spec_from_file_location("movie_recommender", str(module_path))
         movie_recommender = importlib.util.module_from_spec(spec)
@@ -155,8 +166,52 @@ _background_tasks: Set[asyncio.Task] = set()
 _scheduled_recommendations: Dict[tuple[int, int], asyncio.Task] = {}
 _tmdb_inflight: Dict[str, asyncio.Task] = {}
 _tmdb_client: Optional[httpx.AsyncClient] = None
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 TV_SEASON_FETCH_CONCURRENCY = 4
 _tv_season_semaphore = asyncio.Semaphore(TV_SEASON_FETCH_CONCURRENCY)
+_user_state_locks_guard = threading.Lock()
+_user_state_locks: Dict[str, threading.Lock] = {}
+_movies_by_id: Dict[int, Dict[str, Any]] = {}
+_movies_by_id_meta: tuple[int, int] = (0, -1)
+
+
+def _get_user_state_lock(user_ip: str) -> threading.Lock:
+    with _user_state_locks_guard:
+        lock = _user_state_locks.get(user_ip)
+        if lock is None:
+            if len(_user_state_locks) > 4096:
+                _user_state_locks.clear()
+            lock = threading.Lock()
+            _user_state_locks[user_ip] = lock
+        return lock
+
+
+def _parse_release_year(value: Any) -> int:
+    """Safely extract a 4-digit year from a TMDB date string."""
+    if not value:
+        return 0
+    prefix = str(value).strip()[:4]
+    if len(prefix) == 4 and prefix.isdigit():
+        return int(prefix)
+    return 0
+
+
+def _get_local_movie_by_id(movie_id: int) -> Optional[Dict[str, Any]]:
+    """O(1) cached lookup of local dataset movies by id/movieId."""
+    global _movies_by_id, _movies_by_id_meta
+    movie_recommender._update_movies_map_if_needed()
+    movies_map = movie_recommender._movies_map
+    meta = (id(movies_map), len(movies_map))
+    if _movies_by_id_meta != meta:
+        index: Dict[int, Dict[str, Any]] = {}
+        for m in movies_map.values():
+            for key in ("id", "movieId"):
+                val = m.get(key)
+                if isinstance(val, int):
+                    index.setdefault(val, m)
+        _movies_by_id = index
+        _movies_by_id_meta = meta
+    return _movies_by_id.get(movie_id)
 
 
 async def cache_get(key: str, default: Any = None) -> Any:
@@ -173,11 +228,26 @@ async def cache_set(key: str, value: Any, *, expire: Optional[float] = None) -> 
 
 
 async def get_tmdb_client() -> httpx.AsyncClient:
-    """Return the process-wide TMDB client and connection pool."""
+    """Return the process-wide TMDB client and connection pool (or test double)."""
     global _tmdb_client
+    if httpx.AsyncClient is not _REAL_HTTPX_ASYNC_CLIENT:
+        return httpx.AsyncClient(timeout=15.0)
     if _tmdb_client is None or _tmdb_client.is_closed:
-        _tmdb_client = httpx.AsyncClient(timeout=15.0, limits=httpx.Limits(max_connections=50, max_keepalive_connections=20))
+        _tmdb_client = _REAL_HTTPX_ASYNC_CLIENT(
+            timeout=15.0,
+            limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+        )
     return _tmdb_client
+
+
+@asynccontextmanager
+async def tmdb_client_session(timeout: float = 15.0):
+    """Yield the pooled TMDB client in production or a fresh patched client in tests."""
+    if httpx.AsyncClient is not _REAL_HTTPX_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            yield client
+    else:
+        yield await get_tmdb_client()
 
 
 async def coalesced_tmdb_call(cache_key: str, operation):
@@ -201,12 +271,20 @@ def indexed_cache_key(namespace: str, values: Dict[str, Any]) -> str:
     return f"{namespace}:v1:{digest}"
 
 
+def _log_background_task_result(completed: asyncio.Task) -> None:
+    if completed.cancelled():
+        return
+    exc = completed.exception()
+    if exc is not None:
+        logger.warning("Background task failed: %s", exc)
+
+
 def schedule_background(coro) -> asyncio.Task:
     """Schedule cache warming work without delaying an HTTP response."""
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
-    task.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
+    task.add_done_callback(_log_background_task_result)
     return task
 
 
@@ -239,31 +317,73 @@ def get_user_genres_set(user_ip: str) -> Set[str]:
 
 def add_user_genre(user_ip: str, genre: str) -> None:
     """Track a unique genre for a specific user IP."""
-    genres = get_user_genres_set(user_ip)
-    if genre.lower() not in genres:
-        genres.add(genre.lower())
-        cache.set(f"genres_{user_ip}", genres, expire=86400 * 7)
+    normalized = genre.strip().lower()
+    if not normalized:
+        return
+    with _get_user_state_lock(user_ip):
+        genres = set(get_user_genres_set(user_ip))
+        if normalized not in genres:
+            genres.add(normalized)
+            cache.set(f"genres_{user_ip}", genres, expire=86400 * 7)
 
 def get_user_favorite_keys(user_ip: str) -> Set[tuple[str, int]]:
     """Get favorite movie keys associated with a specific user IP."""
     return cache.get(f"fav_keys_{user_ip}", set())
 
 def add_user_favorite_key(user_ip: str, name: str, year: int) -> None:
-    """Add a favorite movie key for a specific user IP."""
-    keys = get_user_favorite_keys(user_ip)
-    keys.add((name, year))
-    cache.set(f"fav_keys_{user_ip}", keys, expire=86400 * 30)
+    """Add a favorite movie key for a specific user IP (case-insensitive dedup)."""
+    clean_name = name.strip()
+    norm_key = (clean_name.lower(), year)
+    with _get_user_state_lock(user_ip):
+        keys = set(get_user_favorite_keys(user_ip))
+        if not any((str(saved_name).strip().lower(), saved_year) == norm_key for saved_name, saved_year in keys):
+            keys.add((clean_name, year))
+            cache.set(f"fav_keys_{user_ip}", keys, expire=86400 * 30)
 
 def remove_user_favorite_key(user_ip: str, name: str, year: int) -> None:
-    """Remove a favorite movie key for a specific user IP."""
-    keys = get_user_favorite_keys(user_ip)
-    keys.discard((name, year))
-    cache.set(f"fav_keys_{user_ip}", keys, expire=86400 * 30)
+    """Remove a favorite movie key for a specific user IP (case-insensitive)."""
+    norm_key = (name.strip().lower(), year)
+    with _get_user_state_lock(user_ip):
+        keys = get_user_favorite_keys(user_ip)
+        updated = {
+            (saved_name, saved_year)
+            for saved_name, saved_year in keys
+            if (str(saved_name).strip().lower(), saved_year) != norm_key
+        }
+        if len(updated) != len(keys):
+            cache.set(f"fav_keys_{user_ip}", updated, expire=86400 * 30)
 
 
-def build_user_favorite_movies(user_ip: str) -> tuple[Set[tuple[str, int]], List[Dict[str, Any]]]:
+_orig_get_user_genres_set = get_user_genres_set
+_orig_get_user_favorite_keys = get_user_favorite_keys
+
+
+async def async_get_user_genres_set(user_ip: str) -> Set[str]:
+    if get_user_genres_set is not _orig_get_user_genres_set:
+        return get_user_genres_set(user_ip)
+    return await asyncio.to_thread(get_user_genres_set, user_ip)
+
+
+async def async_add_user_genre(user_ip: str, genre: str) -> None:
+    await asyncio.to_thread(add_user_genre, user_ip, genre)
+
+
+async def async_get_user_favorite_keys(user_ip: str) -> Set[tuple[str, int]]:
+    if get_user_favorite_keys is not _orig_get_user_favorite_keys:
+        return get_user_favorite_keys(user_ip)
+    return await asyncio.to_thread(get_user_favorite_keys, user_ip)
+
+
+async def async_add_user_favorite_key(user_ip: str, name: str, year: int) -> None:
+    await asyncio.to_thread(add_user_favorite_key, user_ip, name, year)
+
+
+async def async_remove_user_favorite_key(user_ip: str, name: str, year: int) -> None:
+    await asyncio.to_thread(remove_user_favorite_key, user_ip, name, year)
+
+
+def _build_favorite_movies_from_keys(fav_keys: Set[tuple[str, int]]) -> tuple[Set[tuple[str, int]], List[Dict[str, Any]]]:
     """Build recommendation seeds from local movies and TMDB-only favorites."""
-    fav_keys = get_user_favorite_keys(user_ip)
     # The recommender can replace its map when the dataset is reloaded. Read
     # the module attribute after refreshing instead of using the imported
     # snapshot captured during API startup.
@@ -272,7 +392,7 @@ def build_user_favorite_movies(user_ip: str) -> tuple[Set[tuple[str, int]], List
 
     favorite_movies = []
     for name, year in fav_keys:
-        key = (name.lower(), year)
+        key = (str(name).strip().lower(), year)
         if key in current_movies_map:
             favorite_movies.append(current_movies_map[key])
         else:
@@ -290,6 +410,17 @@ def build_user_favorite_movies(user_ip: str) -> tuple[Set[tuple[str, int]], List
             favorite_movies.append(favorite)
 
     return fav_keys, favorite_movies
+
+
+def build_user_favorite_movies(user_ip: str) -> tuple[Set[tuple[str, int]], List[Dict[str, Any]]]:
+    """Build recommendation seeds from local movies and TMDB-only favorites."""
+    return _build_favorite_movies_from_keys(get_user_favorite_keys(user_ip))
+
+
+async def async_build_user_favorite_movies(user_ip: str) -> tuple[Set[tuple[str, int]], List[Dict[str, Any]]]:
+    """Non-blocking version of build_user_favorite_movies for async endpoints."""
+    fav_keys = await async_get_user_favorite_keys(user_ip)
+    return await asyncio.to_thread(_build_favorite_movies_from_keys, fav_keys)
 
 # Add bare domains and both http/https for common origins
 base_origins = [
@@ -311,24 +442,40 @@ ALLOWED_ORIGIN_REGEX = env_regex if env_regex else r"^https?://([a-z0-9-]+\.)*lo
 
 FAVORITES_FILE = os.getenv("FAVORITES_FILE", "favorites.json")
 
-# Custom CORS Logging Middleware
-class CORSLoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        origin = request.headers.get("origin")
-        response = await call_next(request)
+# Custom CORS Logging Middleware (pure ASGI to avoid BaseHTTPMiddleware buffering overhead)
+class CORSLoggingMiddleware:
+    def __init__(self, app):
+        self.app = app
 
-        if response.status_code == 400:
-            logger.warning(
-                "HTTP 400 response: method=%s, path=%s, origin=%s",
-                request.method,
-                request.url.path,
-                origin or "none",
-            )
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-        return response
+        origin = None
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"origin":
+                origin = value.decode("latin1")
+                break
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start" and message.get("status") == 400:
+                logger.warning(
+                    "HTTP 400 response: method=%s, path=%s, origin=%s",
+                    scope.get("method", "UNKNOWN"),
+                    scope.get("path", ""),
+                    origin or "none",
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 def refresh_favorites_state() -> None:
     load_favorites(FAVORITES_FILE)
+
+
+async def async_refresh_favorites_state() -> None:
+    await asyncio.to_thread(refresh_favorites_state)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
