@@ -694,22 +694,24 @@ AFFILIATE_LINKS = {
 
 async def fetch_trending_from_tmdb(pages: int = 3) -> List[Dict[str, Any]]:
     """Helper to fetch multiple pages of trending/popular movies from TMDB."""
+    if not TMDB_API_KEY:
+        # TMDB is required for trending data; return empty list when API key not configured
+        return []
+
     cache_key = f"trending_pages_{pages}"
     cached_result = await cache_get(cache_key)
     if cached_result is not None:
         logger.info(f"Returning cached trending results for {pages} pages")
         return cached_result
 
-    if not TMDB_API_KEY:
-        # TMDB is required for trending data; return empty list when API key not configured
-        return []
-
     all_results = []
-    client = await get_tmdb_client()
-    if client is not None:
+    async with tmdb_client_session() as client:
         # Fetch multiple pages concurrently to avoid sequential HTTP wait
         tasks = [
-            client.get(f"https://api.themoviedb.org/3/movie/popular?api_key={TMDB_API_KEY}&page={page}")
+            client.get(
+                "https://api.themoviedb.org/3/movie/popular",
+                params={"api_key": TMDB_API_KEY, "page": page},
+            )
             for page in range(1, pages + 1)
         ]
         responses = await asyncio.gather(*tasks, return_exceptions=True)
@@ -720,14 +722,14 @@ async def fetch_trending_from_tmdb(pages: int = 3) -> List[Dict[str, Any]]:
                     all_results.extend(data.get("results", []))
                 except Exception as e:
                     logger.warning(f"Failed to parse TMDB page response: {e}")
-    
+
     if not all_results:
         # No TMDB results available for trending; return empty list
         return []
 
     # Deduplicate by TMDB ID
-    unique_results = {r['id']: r for r in all_results}.values()
-    
+    unique_results = {r['id']: r for r in all_results if r.get('id') is not None}.values()
+
     formatted = []
     for m in unique_results:
         genre_ids = m.get("genre_ids", [])
@@ -735,7 +737,7 @@ async def fetch_trending_from_tmdb(pages: int = 3) -> List[Dict[str, Any]]:
         formatted.append({
             "id": m.get("id"),
             "name": m.get("title"),
-            "year": int(m.get("release_date", "0000")[:4]) if m.get("release_date") else 0,
+            "year": _parse_release_year(m.get("release_date")),
             "description": m.get("overview"),
             "rating": round(m.get("vote_average", 0), 1),
             "poster_url": f"https://image.tmdb.org/t/p/w500{m.get('poster_path')}" if m.get("poster_path") else None,
@@ -743,9 +745,9 @@ async def fetch_trending_from_tmdb(pages: int = 3) -> List[Dict[str, Any]]:
             "category": "Trending",
             "box_office_millions": None
         })
-    
-    # Cache the formatted results for 24 hours
-    await cache_set(cache_key, formatted, expire=86400)
+
+    # Cache the formatted results for 30 minutes
+    await cache_set(cache_key, formatted, expire=1800)
     return formatted
 
 def select_tmdb_trailer(videos: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -808,8 +810,27 @@ async def tmdb_search_movie(title: str, year: Optional[int] = None, limit: int =
             return []
 
     async def operation():
-        return await _fetch(client or await get_tmdb_client())
+        if client is not None:
+            return await _fetch(client)
+        async with tmdb_client_session() as session_client:
+            return await _fetch(session_client)
     return await coalesced_tmdb_call(cache_key, operation)
+
+
+def _format_tmdb_movie_entry(r: Dict[str, Any], category: str = "TMDB") -> Dict[str, Any]:
+    return {
+        "id": r.get("id"),
+        "name": r.get("title"),
+        "year": _parse_release_year(r.get("release_date")),
+        "category": category,
+        "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
+        "box_office_millions": None,
+        "rating": round(r.get("vote_average", 0), 1),
+        "description": r.get("overview"),
+        "poster_url": f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get('poster_path') else None,
+        "tmdb_popularity": r.get("popularity", 0.0),
+        "tmdb_rank": r.get("vote_count", 0),
+    }
 
 
 async def tmdb_get_recommendations(tmdb_id: int, top_n: int = 10, client: Optional[httpx.AsyncClient] = None) -> List[Dict[str, Any]]:
@@ -828,19 +849,7 @@ async def tmdb_get_recommendations(tmdb_id: int, top_n: int = 10, client: Option
                 logger.warning("TMDB recommendations returned status %s for id=%s", resp.status_code, tmdb_id)
                 return []
             raw = resp.json().get("results", [])[:top_n]
-            formatted = []
-            for r in raw:
-                formatted.append({
-                    "id": r.get("id"),
-                    "name": r.get("title"),
-                    "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
-                    "category": "TMDB",
-                    "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
-                    "box_office_millions": None,
-                    "rating": round(r.get("vote_average", 0), 1),
-                    "description": r.get("overview"),
-                    "poster_url": f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get('poster_path') else None
-                })
+            formatted = [_format_tmdb_movie_entry(r) for r in raw]
             await cache_set(cache_key, formatted, expire=86400)
             return formatted
         except Exception:
@@ -848,7 +857,10 @@ async def tmdb_get_recommendations(tmdb_id: int, top_n: int = 10, client: Option
             return []
 
     async def operation():
-        return await _fetch(client or await get_tmdb_client())
+        if client is not None:
+            return await _fetch(client)
+        async with tmdb_client_session() as session_client:
+            return await _fetch(session_client)
     return await coalesced_tmdb_call(cache_key, operation)
 
 
@@ -868,19 +880,7 @@ async def tmdb_get_similar(tmdb_id: int, top_n: int = 10, client: Optional[httpx
                 logger.warning("TMDB similar returned status %s for id=%s", resp.status_code, tmdb_id)
                 return []
             raw = resp.json().get("results", [])[:top_n]
-            formatted = []
-            for r in raw:
-                formatted.append({
-                    "id": r.get("id"),
-                    "name": r.get("title"),
-                    "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
-                    "category": "TMDB",
-                    "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
-                    "box_office_millions": None,
-                    "rating": round(r.get("vote_average", 0), 1),
-                    "description": r.get("overview"),
-                    "poster_url": f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get('poster_path') else None
-                })
+            formatted = [_format_tmdb_movie_entry(r) for r in raw]
             await cache_set(cache_key, formatted, expire=86400)
             return formatted
         except Exception:
@@ -888,7 +888,10 @@ async def tmdb_get_similar(tmdb_id: int, top_n: int = 10, client: Optional[httpx
             return []
 
     async def operation():
-        return await _fetch(client or await get_tmdb_client())
+        if client is not None:
+            return await _fetch(client)
+        async with tmdb_client_session() as session_client:
+            return await _fetch(session_client)
     return await coalesced_tmdb_call(cache_key, operation)
 
 
@@ -921,7 +924,9 @@ async def tmdb_discover(
     if rating_min is not None:
         params["vote_average.gte"] = rating_min
     
-    cache_key = indexed_cache_key("tmdb-discover", params)
+    cache_params = {k: v for k, v in params.items() if k != "api_key"}
+    cache_params["_limit"] = limit
+    cache_key = indexed_cache_key("tmdb-discover", cache_params)
     cached = await cache_get(cache_key)
     if cached is not None:
         return cached[:limit]
@@ -933,21 +938,7 @@ async def tmdb_discover(
                 logger.warning("TMDB discover returned status %s", resp.status_code)
                 return []
             raw = resp.json().get("results", [])[:limit]
-            formatted = []
-            for r in raw:
-                formatted.append({
-                    "id": r.get("id"),
-                    "name": r.get("title"),
-                    "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
-                    "category": "TMDB",
-                    "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
-                    "box_office_millions": None,
-                    "rating": round(r.get("vote_average", 0), 1),
-                    "description": r.get("overview"),
-                    "poster_url": f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get('poster_path') else None,
-                    "tmdb_popularity": r.get("popularity", 0.0),
-                    "tmdb_rank": r.get("vote_count", 0)
-                })
+            formatted = [_format_tmdb_movie_entry(r) for r in raw]
             await cache_set(cache_key, formatted, expire=86400)
             return formatted
         except Exception:
@@ -955,7 +946,10 @@ async def tmdb_discover(
             return []
 
     async def operation():
-        return await _fetch(client or await get_tmdb_client())
+        if client is not None:
+            return await _fetch(client)
+        async with tmdb_client_session() as session_client:
+            return await _fetch(session_client)
     return await coalesced_tmdb_call(cache_key, operation)
 
 
@@ -1023,18 +1017,34 @@ async def get_hybrid_recommendations(
         return []
     
     candidates = []
-    
-    # 1. Fetch candidate pool from TMDB
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        # If tmdb_id provided, get recommendations and similar movies
-        if tmdb_id:
-            recs = await tmdb_get_recommendations(tmdb_id, top_n=15, client=client)
-            similar = await tmdb_get_similar(tmdb_id, top_n=15, client=client)
-            candidates.extend(recs)
-            candidates.extend(similar)
-        
-        # Always supplement with discover results for diversity
-        discover_results = await tmdb_discover(
+    seed_movie: Optional[Dict[str, Any]] = None
+
+    async def _fetch_seed_movie(movie_id: int, c: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
+        try:
+            resp = await c.get(f"https://api.themoviedb.org/3/movie/{movie_id}", params={"api_key": TMDB_API_KEY})
+            if resp.status_code == 200:
+                data = resp.json()
+                genre_names = [g.get("name") for g in data.get("genres", []) if g.get("name")]
+                return {
+                    "id": data.get("id"),
+                    "name": data.get("title", ""),
+                    "year": _parse_release_year(data.get("release_date")),
+                    "category": "TMDB",
+                    "genre": ", ".join(genre_names) if genre_names else "Movie",
+                    "box_office_millions": None,
+                    "rating": round(data.get("vote_average", 0.0), 1),
+                    "description": data.get("overview"),
+                    "poster_url": f"https://image.tmdb.org/t/p/w500{data.get('poster_path')}" if data.get("poster_path") else None,
+                    "tmdb_popularity": data.get("popularity", 0.0),
+                    "tmdb_rank": data.get("vote_count", 0),
+                }
+        except Exception:
+            logger.debug("Could not fetch seed movie details for id=%s", movie_id)
+        return None
+
+    # 1. Fetch candidate pool from TMDB concurrently
+    async with tmdb_client_session(timeout=15.0) as client:
+        discover_coro = tmdb_discover(
             genre_ids=genre_ids,
             year_min=year_min,
             year_max=year_max,
@@ -1044,18 +1054,37 @@ async def get_hybrid_recommendations(
             limit=30,
             client=client
         )
-        candidates.extend(discover_results)
-    
-    # Deduplicate by TMDB ID
-    unique_candidates = {c.get("id"): c for c in candidates if c.get("id")}.values()
+        if tmdb_id:
+            coros = [
+                tmdb_get_recommendations(tmdb_id, top_n=15, client=client),
+                tmdb_get_similar(tmdb_id, top_n=15, client=client),
+                discover_coro,
+            ]
+            if not favorite_movies:
+                coros.append(_fetch_seed_movie(tmdb_id, client))
+            gathered = await asyncio.gather(*coros, return_exceptions=True)
+            for idx, res in enumerate(gathered[:3]):
+                if isinstance(res, list):
+                    candidates.extend(res)
+            if not favorite_movies and len(gathered) > 3 and isinstance(gathered[3], dict):
+                seed_movie = gathered[3]
+        else:
+            discover_results = await discover_coro
+            candidates.extend(discover_results)
+
+    # Deduplicate by TMDB ID (exclude seed movie itself when tmdb_id is given)
+    unique_candidates = {
+        c.get("id"): c for c in candidates
+        if c.get("id") and (tmdb_id is None or c.get("id") != tmdb_id)
+    }.values()
     candidates_list = list(unique_candidates)
-    
+
     if not candidates_list:
         return []
-    
+
     # 2. Convert to content function format
     content_candidates = [convert_tmdb_to_content_format(c) for c in candidates_list]
-    
+
     # 3. Score with content-based functions
     if favorite_movies:
         # Personalized scoring based on favorites
@@ -1066,8 +1095,11 @@ async def get_hybrid_recommendations(
             limit=len(content_candidates)
         )
     elif tmdb_id:
-        # Find the target movie in candidates for similarity scoring
-        target_movie = next((c for c in content_candidates if c.get("id") == tmdb_id), None)
+        target_movie = (
+            convert_tmdb_to_content_format(seed_movie)
+            if seed_movie is not None
+            else next((c for c in content_candidates if c.get("id") == tmdb_id), None)
+        )
         if target_movie:
             scored = get_content_recommendations(
                 target_movie=target_movie,
@@ -1079,7 +1111,6 @@ async def get_hybrid_recommendations(
             # Fallback: score all candidates against each other
             scored = []
             for c in content_candidates:
-                # Use average similarity against other candidates
                 other_candidates = [m for m in content_candidates if m.get("id") != c.get("id")]
                 if other_candidates:
                     avg_score = sum(compute_weighted_score(c, m) for m in other_candidates[:10]) / min(10, len(other_candidates))
@@ -1136,57 +1167,60 @@ async def get_hybrid_recommendations(
 
 async def get_person_id(name: str) -> Optional[int]:
     """Get TMDB person ID from name"""
-    cache_key = f"person_id_{name.lower()}"
+    normalized = name.strip().lower()
+    if not normalized or not TMDB_API_KEY:
+        return None
+    cache_key = f"person_id_{normalized}"
     cached = await cache_get(cache_key)
     if cached is not None:
         return cached
-    
-    if not TMDB_API_KEY:
+
+    async def operation():
+        async with tmdb_client_session() as client:
+            try:
+                response = await client.get(
+                    "https://api.themoviedb.org/3/search/person",
+                    params={"api_key": TMDB_API_KEY, "query": name.strip()}
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    results = data.get("results", [])
+                    if results:
+                        person_id = results[0].get("id")
+                        if person_id is not None:
+                            await cache_set(cache_key, person_id, expire=86400 * 7)
+                        return person_id
+            except Exception as e:
+                logger.warning(f"Failed to get person ID for {name}: {e}")
         return None
-    
-    client = await get_tmdb_client()
-    try:
-        response = await client.get(
-            "https://api.themoviedb.org/3/search/person",
-            params={"api_key": TMDB_API_KEY, "query": name}
-        )
-        if response.status_code == 200:
-            data = response.json()
-            results = data.get("results", [])
-            if results:
-                person_id = results[0].get("id")
-                await cache_set(cache_key, person_id, expire=86400 * 7)  # Cache for 7 days
-                return person_id
-    except Exception as e:
-        logger.warning(f"Failed to get person ID for {name}: {e}")
-    
-    return None
+
+    return await coalesced_tmdb_call(cache_key, operation)
+
 
 def extract_filters_from_text(text: str) -> Dict[str, Any]:
     """Simple rule-based filter extraction from text"""
     filters: Dict[str, Any] = {}
-    if not text:
+    if not text or not text.strip():
         return filters
-        
+
     text_lower = text.lower()
-    
-    # Extract genres
+
+    # Extract genres using word boundaries to avoid substring false positives
     genre_keywords = {name.lower(): name for name in TMDB_GENRES.values()}
     genre_keywords["sci-fi"] = "Sci-Fi"
     genre_keywords["scifi"] = "Sci-Fi"
     genre_keywords["science fiction"] = "Sci-Fi"
-    
+
     genres = []
     for keyword, genre_name in genre_keywords.items():
-        if keyword in text_lower:
+        if re.search(rf"\b{re.escape(keyword)}\b", text_lower):
             if genre_name not in genres:
                 genres.append(genre_name)
-    
+
     if genres:
         filters["genres"] = genres
-    
+
     # Extract years
-    import re
     year_pattern = r'\b(19[0-9]{2}|20[0-9]{2})\b'
     years = re.findall(year_pattern, text)
     if years:
@@ -1197,22 +1231,26 @@ def extract_filters_from_text(text: str) -> Dict[str, Any]:
         else:
             filters["year_min"] = min(years_int)
             filters["year_max"] = max(years_int)
-    
-    # Extract rating
-    rating_pattern = r'rating\s*(?:above|over|>|>=)\s*([0-9.]+)'
+
+    # Extract rating safely
+    rating_pattern = r'rating\s*(?:above|over|>|>=)\s*(\d+(?:\.\d+)?)'
     rating_match = re.search(rating_pattern, text_lower)
     if rating_match:
         filters["rating_min"] = float(rating_match.group(1))
-    
+
     # Extract cast / director mentions
     cast_match = re.search(r'(?:starring|with|featuring)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)', text)
     if cast_match:
         filters["cast"] = cast_match.group(1)
-        
+
     director_match = re.search(r'(?:directed by|director)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)', text, re.IGNORECASE)
     if director_match:
         filters["director"] = director_match.group(1)
-    
+
+    # Preserve plain title/keyword search when no structured filters matched
+    if not filters:
+        filters["query"] = text.strip()
+
     return filters
 
 def get_user_preferences(user_ip: str) -> Dict[str, Any]:
@@ -1235,10 +1273,19 @@ def save_user_preferences(user_ip: str, prefs: Dict[str, Any]) -> None:
 
 def update_user_preferences_from_favorites(user_ip: str) -> None:
     """Update user preferences based on their favorite movies."""
-    prefs = get_user_preferences(user_ip)
-    fav_keys = get_user_favorite_keys(user_ip)
-    prefs["viewed_movies"] = {(name, year) for name, year in fav_keys}
-    save_user_preferences(user_ip, prefs)
+    with _get_user_state_lock(user_ip):
+        prefs = get_user_preferences(user_ip)
+        fav_keys = get_user_favorite_keys(user_ip)
+        prefs["viewed_movies"] = {(name, year) for name, year in fav_keys}
+        save_user_preferences(user_ip, prefs)
+
+
+async def async_get_user_preferences(user_ip: str) -> Dict[str, Any]:
+    return await asyncio.to_thread(get_user_preferences, user_ip)
+
+
+async def async_update_user_preferences_from_favorites(user_ip: str) -> None:
+    await asyncio.to_thread(update_user_preferences_from_favorites, user_ip)
 
 
 
@@ -1255,7 +1302,7 @@ async def ping():
 @limiter.limit("60/minute")
 async def root(request: Request):
     """API root endpoint with basic information."""
-    refresh_favorites_state()
+    await async_refresh_favorites_state()
     return {
         "message": "Movie Recommender API",
         "version": "1.0.0",
@@ -1354,10 +1401,13 @@ def _tmdb_image(path: Optional[str], size: str = "w500") -> Optional[str]:
 
 
 def _tv_genres(item: Dict[str, Any]) -> List[str]:
-    values = item.get("genres", [])
-    if values and isinstance(values[0], dict):
-        return [str(value.get("name")) for value in values if value.get("name")]
-    return [TMDB_TV_GENRES.get(value, "Unknown") for value in values]
+    values = item.get("genres")
+    if values:
+        if isinstance(values[0], dict):
+            return [str(value.get("name")) for value in values if value.get("name")]
+        return [TMDB_TV_GENRES.get(value, "Unknown") for value in values]
+    genre_ids = item.get("genre_ids", [])
+    return [TMDB_TV_GENRES.get(value, "Unknown") for value in genre_ids]
 
 
 def _format_tv_summary(item: Dict[str, Any], *, include_details: bool = False) -> Dict[str, Any]:
@@ -1417,8 +1467,8 @@ async def _tmdb_tv_get(path: str, params: Optional[Dict[str, Any]] = None) -> Di
         raise HTTPException(status_code=503, detail="TMDB integration is not configured")
     request_params = {"api_key": TMDB_API_KEY, **(params or {})}
     try:
-        client = await get_tmdb_client()
-        response = await client.get(f"https://api.themoviedb.org/3{path}", params=request_params)
+        async with tmdb_client_session() as client:
+            response = await client.get(f"https://api.themoviedb.org/3{path}", params=request_params)
     except httpx.RequestError:
         logger.exception("TMDB TV request failed: %s", path)
         raise HTTPException(status_code=502, detail="Failed to reach TMDB")
@@ -1536,8 +1586,14 @@ async def get_tv_stream(request: Request, series_id: int = Path(..., ge=1)):
 @app.get("/api/tv/{series_id}/seasons", response_model=List[Season])
 @limiter.limit("30/minute")
 async def get_tv_seasons(request: Request, series_id: int = Path(..., ge=1)):
-    details = await _tmdb_tv_get(f"/tv/{series_id}")
-    return [_format_season(season) for season in details.get("seasons", [])]
+    cache_key = f"tv-details:v2:{series_id}"
+    cached = await cache_get(cache_key)
+    if cached is not None:
+        return [Season(**s) for s in cached.get("seasons", [])]
+    details = await _tmdb_tv_get(f"/tv/{series_id}", {"append_to_response": "credits,watch/providers"})
+    formatted = _format_tv_summary(details, include_details=True)
+    await cache_set(cache_key, formatted, expire=86400)
+    return [Season(**s) for s in formatted.get("seasons", [])]
 
 
 @app.get("/api/tv/{series_id}/season/{season_number}", response_model=Dict[str, Any])
@@ -1558,11 +1614,15 @@ async def get_tv_episodes(request: Request, series_id: int = Path(..., ge=1), se
         async with _tv_season_semaphore:
             return await _fetch_tv_season(series_id, number)
 
+    target_seasons = seasons[:30]
     season_data = await asyncio.gather(
-        *(fetch_limited(number) for number in seasons[:30]),
+        *(fetch_limited(number) for number in target_seasons),
         return_exceptions=True,
     )
-    return [episode for data in season_data if isinstance(data, dict) for episode in data.get("episodes", [])]
+    successful = [data for data in season_data if isinstance(data, dict)]
+    if target_seasons and not successful:
+        raise HTTPException(status_code=502, detail="Failed to fetch TV episodes from TMDB")
+    return [episode for data in successful for episode in data.get("episodes", [])]
 
 
 @app.get("/api/tv/{series_id}/season/{season_number}/episode/{episode_number}/stream", response_model=EpisodeStreamResponse)
@@ -1596,9 +1656,16 @@ async def get_tv_recommendations(request: Request, series_id: int = Path(..., ge
     recommendations, similar = await asyncio.gather(
         _tmdb_tv_get(f"/tv/{series_id}/recommendations", {"page": 1}),
         _tmdb_tv_get(f"/tv/{series_id}/similar", {"page": 1}),
+        return_exceptions=True,
     )
+    if isinstance(recommendations, BaseException) and isinstance(similar, BaseException):
+        if isinstance(recommendations, HTTPException):
+            raise recommendations
+        raise HTTPException(status_code=502, detail="Failed to fetch TV recommendations from TMDB")
+    rec_items = recommendations.get("results", []) if isinstance(recommendations, dict) else []
+    sim_items = similar.get("results", []) if isinstance(similar, dict) else []
     result, seen = [], set()
-    for item in recommendations.get("results", []) + similar.get("results", []):
+    for item in rec_items + sim_items:
         if item.get("id") and item["id"] not in seen:
             seen.add(item["id"])
             result.append(_format_tv_summary(item))
@@ -1614,7 +1681,7 @@ def get_tv_features(series: Dict[str, Any]) -> Dict[str, Any]:
         "genres": set(series.get("genres", [])),
         "actors": {person.get("name") for person in (series.get("credits", {}).get("cast", []) if isinstance(series.get("credits"), dict) else series.get("cast", []))[:5] if isinstance(person, dict) and person.get("name")},
         "director": series.get("created_by", []),
-        "year": int((series.get("first_air_date") or "0000")[:4]),
+        "year": _parse_release_year(series.get("first_air_date")),
         "status": series.get("status", ""),
         "seasons": series.get("number_of_seasons", 0),
         "keywords": set(series.get("keywords", [])),
@@ -1625,20 +1692,12 @@ def get_tv_features(series: Dict[str, Any]) -> Dict[str, Any]:
 @limiter.limit("20/minute")
 async def get_trending_movies(request: Request, genre: Optional[str] = Query(None)):
     """Fetch trending movies. Returns 10 by default, or filtered results, with caching"""
-    user_ip = request.client.host if request.client else "unknown"
-    
-    if genre:
-        add_user_genre(user_ip, genre)
+    user_ip = get_client_ip(request)
 
-    cache_key = f"trending_v1"
-    cached = await cache_get(cache_key)
-    if cached is not None:
-        trending_data = cached
-    else:
-        trending_data = await fetch_trending_from_tmdb()
-        if trending_data:
-            # Cache for 30 minutes
-            await cache_set(cache_key, trending_data, expire=1800)
+    if genre:
+        await async_add_user_genre(user_ip, genre)
+
+    trending_data = await fetch_trending_from_tmdb()
 
     # Fall back to local dataset if TMDB returns no data
     if not trending_data:
@@ -1677,33 +1736,343 @@ async def search_movies(
 ):
     """
     Unified Search Endpoint:
-    - Locked: Searches only live TMDB trending data (Name & Genre).
-    - Unlocked: Searches BOTH live TMDB and Classic Vault (CSV).
+    Searches live TMDB (/search/movie or /discover/movie) when configured,
+    falling back to trending TMDB results and the local dataset.
     """
-    user_ip = request.client.host if request.client else "unknown"
-    
+    user_ip = get_client_ip(request)
+
     if genre:
-        add_user_genre(user_ip, genre)
-    
-    if not q and not genre:
+        await async_add_user_genre(user_ip, genre)
+
+    if not q and not genre and year is None:
         return []
 
-    trending = await fetch_trending_from_tmdb()
-    q_lower = q.lower() if q else ""
-    g_lower = genre.lower() if genre else ""
+    q_clean = q.strip() if q else ""
+    q_lower = q_clean.lower()
+    g_lower = genre.strip().lower() if genre else ""
+    matches: List[Dict[str, Any]] = []
 
-    tmdb_matches = []
-    for m in trending:
-        name_match = not q_lower or q_lower in m.get('name', '').lower()
-        genre_match = not g_lower or g_lower in m.get('genre', '').lower()
-        q_genre_match = q_lower and q_lower in m.get('genre', '').lower()
-        year_match = (year is None) or (m.get('year') == year)
+    if TMDB_API_KEY:
+        if q_clean:
+            raw_tmdb = await tmdb_search_movie(q_clean, year=year, limit=min(max_results, 20))
+            for r in raw_tmdb:
+                formatted = _format_tmdb_movie_entry(r, category="Search Result")
+                if g_lower and g_lower not in formatted.get("genre", "").lower():
+                    continue
+                matches.append(formatted)
+        elif g_lower or year is not None:
+            genre_ids = get_genre_ids_from_names([genre.strip()]) if genre else None
+            if genre and not genre_ids:
+                matches = []
+            else:
+                matches = await tmdb_discover(
+                    genre_ids=genre_ids,
+                    year_min=year,
+                    year_max=year,
+                    limit=min(max_results, 20),
+                )
 
-        if (name_match or q_genre_match) and genre_match and year_match:
-            tmdb_matches.append(m)
+    if not matches:
+        trending = await fetch_trending_from_tmdb()
+        for m in trending:
+            name_match = not q_lower or q_lower in m.get('name', '').lower()
+            genre_match = not g_lower or g_lower in m.get('genre', '').lower()
+            q_genre_match = bool(q_lower and q_lower in m.get('genre', '').lower())
+            year_match = (year is None) or (m.get('year') == year)
 
-    # Return TMDB-only matches, creating Pydantic objects only for requested slice
-    return [MovieResponse(**m) for m in tmdb_matches[:max_results]]
+            if (name_match or q_genre_match) and genre_match and year_match:
+                matches.append(m)
+
+    if not matches:
+        import movie_recommender as mr
+        for m in mr.movies:
+            name_match = not q_lower or q_lower in m.get('name', '').lower()
+            genre_str = m.get('genre', '')
+            all_genres = m.get('all_genres', [])
+            genre_match = not g_lower or g_lower in genre_str.lower() or any(g_lower in ag.lower() for ag in all_genres)
+            q_genre_match = bool(q_lower and (q_lower in genre_str.lower() or any(q_lower in ag.lower() for ag in all_genres)))
+            year_match = (year is None) or (m.get('year') == year)
+
+            if (name_match or q_genre_match) and genre_match and year_match:
+                matches.append(m)
+
+    return [MovieResponse(**m) for m in matches[:max_results]]
+
+
+ALLOWED_SORT_BY = {
+    "popularity.desc",
+    "popularity.asc",
+    "vote_average.desc",
+    "vote_average.asc",
+    "release_date.desc",
+    "release_date.asc",
+    "primary_release_date.desc",
+    "primary_release_date.asc",
+    "revenue.desc",
+    "revenue.asc",
+    "vote_count.desc",
+    "vote_count.asc",
+}
+
+
+async def _execute_advanced_search(
+    request: Request,
+    query: Optional[str] = None,
+    keywords: Optional[str] = None,
+    genres: Optional[str] = None,
+    year_min: Optional[int] = None,
+    year_max: Optional[int] = None,
+    rating_min: Optional[float] = None,
+    rating_max: Optional[float] = None,
+    cast: Optional[str] = None,
+    director: Optional[str] = None,
+    language: Optional[str] = None,
+    region: Optional[str] = None,
+    include_adult: bool = False,
+    sort_by: str = "popularity.desc",
+    page: int = 1,
+    limit: int = 20,
+) -> AdvancedSearchResponse:
+    user_ip = get_client_ip(request)
+    query = (query or keywords or "").strip() or None
+
+    if sort_by not in ALLOWED_SORT_BY:
+        raise HTTPException(status_code=422, detail=f"Unsupported sort_by value: {sort_by}")
+
+    # 1. Parse genres if provided
+    genre_list = [g.strip() for g in genres.split(',') if g.strip()] if genres else []
+    genre_ids = get_genre_ids_from_names(genre_list) if genre_list else []
+
+    # Track user preferences for personalization
+    for genre in genre_list:
+        await async_add_user_genre(user_ip, genre)
+
+    if year_min is not None and not 1888 <= year_min <= 2100:
+        raise HTTPException(status_code=422, detail="year_min must be between 1888 and 2100")
+    if year_max is not None and not 1888 <= year_max <= 2100:
+        raise HTTPException(status_code=422, detail="year_max must be between 1888 and 2100")
+    if year_min is not None and year_max is not None and year_min > year_max:
+        raise HTTPException(status_code=422, detail="year_min cannot be greater than year_max")
+    if rating_min is not None and not 0 <= rating_min <= 10:
+        raise HTTPException(status_code=422, detail="rating_min must be between 0 and 10")
+    if rating_max is not None and not 0 <= rating_max <= 10:
+        raise HTTPException(status_code=422, detail="rating_max must be between 0 and 10")
+    if rating_min is not None and rating_max is not None and rating_min > rating_max:
+        raise HTTPException(status_code=422, detail="rating_min cannot be greater than rating_max")
+
+    filters = AdvancedSearchFilters(
+        query=query,
+        genres=genre_list if genre_list else None,
+        year_min=year_min,
+        year_max=year_max,
+        rating_min=rating_min,
+        rating_max=rating_max,
+        cast=cast,
+        director=director,
+        language=language,
+        region=region.upper() if region else None,
+        include_adult=include_adult,
+        sort_by=sort_by
+    )
+
+    # Unknown genre filter cannot match any movie; short-circuit instead of returning unfiltered movies.
+    if genre_list and not genre_ids:
+        return AdvancedSearchResponse(
+            search_results=[],
+            recommendations=[],
+            filters_used=filters,
+            total_results=0,
+            source="TMDB"
+        )
+
+    # Resolve cast and director concurrently
+    cast_id: Optional[int] = None
+    director_id: Optional[int] = None
+    if TMDB_API_KEY and (cast or director):
+        person_tasks = []
+        if cast:
+            person_tasks.append(get_person_id(cast))
+        if director:
+            person_tasks.append(get_person_id(director))
+        person_results = await asyncio.gather(*person_tasks)
+        idx = 0
+        if cast:
+            cast_id = person_results[idx]
+            idx += 1
+            if cast_id is None:
+                return AdvancedSearchResponse(
+                    search_results=[], recommendations=[], filters_used=filters, total_results=0, source="TMDB"
+                )
+        if director:
+            director_id = person_results[idx]
+            if director_id is None:
+                return AdvancedSearchResponse(
+                    search_results=[], recommendations=[], filters_used=filters, total_results=0, source="TMDB"
+                )
+
+    # TMDB's /discover/movie supports metadata, cast, and crew filters (but not free-text query),
+    # while /search/movie supports text query. Use /search/movie when query is given without cast/director
+    # and apply metadata filters to results; use /discover/movie otherwise.
+    use_discover = not query or bool(cast_id or director_id)
+    params: Dict[str, Any] = {
+        "api_key": TMDB_API_KEY,
+        "page": page,
+        "include_adult": include_adult,
+    }
+
+    if region:
+        params["region"] = region.upper()
+    if language:
+        params["with_original_language"] = language.lower()
+
+    if use_discover:
+        params["sort_by"] = sort_by
+        if cast_id:
+            params["with_cast"] = cast_id
+        if director_id:
+            params["with_crew"] = director_id
+        if genre_ids:
+            params["with_genres"] = ",".join(map(str, genre_ids))
+        if year_min:
+            params["primary_release_date.gte"] = f"{year_min}-01-01"
+        if year_max:
+            params["primary_release_date.lte"] = f"{year_max}-12-31"
+        if rating_min is not None:
+            params["vote_average.gte"] = rating_min
+        if rating_max is not None:
+            params["vote_average.lte"] = rating_max
+    else:
+        params["query"] = query
+
+    # 3. Generate cache key (include post-filter params when using /search/movie)
+    cache_params = {key: value for key, value in params.items() if key != "api_key"}
+    cache_params.update({
+        "_use_discover": use_discover,
+        "_query": query,
+        "_genre_ids": genre_ids,
+        "_year_min": year_min,
+        "_year_max": year_max,
+        "_rating_min": rating_min,
+        "_rating_max": rating_max,
+        "_sort_by": sort_by,
+        "_limit": limit,
+    })
+    cache_key = indexed_cache_key(
+        "advanced-search-tmdb" if TMDB_API_KEY else "advanced-search-local",
+        cache_params,
+    )
+    cached = await cache_get(cache_key)
+    if cached is not None:
+        logger.info(f"Returning cached advanced search for {query or 'filters'}")
+        return AdvancedSearchResponse.model_validate(cached) if isinstance(cached, dict) else cached
+
+    # 4. Execute TMDB API call
+    search_results = []
+    total_results = 0
+    upstream_ok = True
+    if TMDB_API_KEY:
+        async with tmdb_client_session(timeout=10.0) as client:
+            try:
+                url = ("https://api.themoviedb.org/3/discover/movie" if use_discover
+                       else "https://api.themoviedb.org/3/search/movie")
+
+                response = await client.get(url, params=params)
+                if response.status_code == 200:
+                    data = response.json()
+                    raw_results = data.get("results", [])
+
+                    # Apply client-side constraints when endpoint doesn't support all filters natively
+                    filtered_raw = []
+                    q_lower = query.lower() if query else ""
+                    required_genres = set(genre_ids)
+                    for r in raw_results:
+                        r_year = _parse_release_year(r.get("release_date"))
+                        r_rating = float(r.get("vote_average", 0.0) or 0.0)
+                        r_genres = set(r.get("genre_ids", []))
+                        if use_discover and q_lower:
+                            haystack = f"{r.get('title', '')} {r.get('overview', '')}".lower()
+                            if q_lower not in haystack:
+                                continue
+                        if not use_discover:
+                            if required_genres and not required_genres.issubset(r_genres):
+                                continue
+                            if year_min is not None and (r_year == 0 or r_year < year_min):
+                                continue
+                            if year_max is not None and (r_year == 0 or r_year > year_max):
+                                continue
+                            if rating_min is not None and r_rating < rating_min:
+                                continue
+                            if rating_max is not None and r_rating > rating_max:
+                                continue
+                            if language and (r.get("original_language") or "").lower() != language.lower():
+                                continue
+                        filtered_raw.append(r)
+
+                    total_results = (
+                        int(data.get("total_results", len(filtered_raw)))
+                        if use_discover and not query
+                        else len(filtered_raw)
+                    )
+
+                    # Format results
+                    for r in filtered_raw[:limit]:
+                        genre_names = [TMDB_GENRES.get(gid, "Unknown") for gid in r.get("genre_ids", [])]
+                        search_results.append(MovieResponse(
+                            id=r.get("id"),
+                            name=r.get("title", ""),
+                            year=_parse_release_year(r.get("release_date")),
+                            category="Search Result",
+                            genre=", ".join(genre_names) if genre_names else "Movie",
+                            description=r.get("overview"),
+                            rating=round(r.get("vote_average", 0.0), 1),
+                            poster_url=f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get("poster_path") else None,
+                            box_office_millions=None
+                        ))
+                else:
+                    upstream_ok = False
+                    logger.warning(f"TMDB API returned {response.status_code}")
+
+            except Exception as e:
+                logger.error(f"Error in advanced search: {e}")
+                raise HTTPException(status_code=500, detail="Search failed")
+
+    # 5. Reuse warm recommendations; otherwise populate them in the
+    # background so the search response is not held up by a second TMDB call.
+    recommendations = []
+    if search_results:
+        top_match_id = search_results[0].id
+        if top_match_id:
+            rec_cache_key = indexed_cache_key(
+                "tmdb-recommendations", {"tmdb_id": top_match_id, "top_n": 10}
+            )
+            cached_recs = await cache_get(rec_cache_key)
+            if cached_recs is not None:
+                recommendations = [MovieResponse(**r) for r in cached_recs]
+            elif TMDB_API_KEY:
+                recommendation_task = schedule_recommendation_warm(top_match_id, top_n=10)
+                await asyncio.sleep(0)
+                if (
+                    recommendation_task.done()
+                    and not recommendation_task.cancelled()
+                    and recommendation_task.exception() is None
+                ):
+                    recs = recommendation_task.result()
+                    recommendations = [MovieResponse(**r) for r in recs]
+
+    response_payload = AdvancedSearchResponse(
+        search_results=search_results,
+        recommendations=recommendations,
+        filters_used=filters,
+        total_results=total_results,
+        source="TMDB"
+    )
+
+    # Only cache valid responses (avoid poisoning cache on upstream errors)
+    if upstream_ok:
+        await cache_set(cache_key, response_payload.model_dump(), expire=3600)
+
+    return response_payload
+
 
 @app.get("/api/movies/advanced-search", response_model=AdvancedSearchResponse)
 @limiter.limit("20/minute")
@@ -1727,176 +2096,12 @@ async def advanced_search(
 ):
     """
     Advanced search with multiple filters and automatic recommendations.
-    
-    Examples:
-    - /api/movies/advanced-search?genres=Action,Sci-Fi&year_min=2010&rating_min=7.0
-    - /api/movies/advanced-search?query=space&year_max=2000
-    - /api/movies/advanced-search?cast=Tom+Hanks&director=Steven+Spielberg
-    - /api/movies/advanced-search?genres=Comedy&sort_by=revenue.desc
     """
-    user_ip = request.client.host if request.client else "unknown"
-    
-    # FastAPI Query objects are exposed when this handler is called directly
-    # (the smart-search endpoint does that), so unwrap their defaults first.
-    def _default(value):
-        return getattr(value, "default", value)
-
-    query, keywords, genres = _default(query), _default(keywords), _default(genres)
-    year_min, year_max = _default(year_min), _default(year_max)
-    rating_min, rating_max = _default(rating_min), _default(rating_max)
-    cast, director = _default(cast), _default(director)
-    language, region = _default(language), _default(region)
-    include_adult = _default(include_adult)
-
-    # Treat keywords as a convenient alias for the text query.  This keeps the
-    # public API expressive while TMDB still receives one text constraint.
-    query = query or keywords
-
-    # Normalize parameters if Query defaults are passed during programmatic calls
-    if not isinstance(sort_by, str):
-        sort_by = getattr(sort_by, "default", "popularity.desc")
-    if not isinstance(page, int):
-        page = getattr(page, "default", 1)
-    if not isinstance(limit, int):
-        limit = getattr(limit, "default", 20)
-
-    # 1. Parse genres if provided
-    genre_list = [g.strip() for g in genres.split(',')] if genres else []
-    genre_ids = get_genre_ids_from_names(genre_list) if genre_list else []
-    
-    # Track user preferences for personalization
-    for genre in genre_list:
-        if genre:
-            add_user_genre(user_ip, genre)
-    
-    if year_min is not None and year_max is not None and year_min > year_max:
-        raise HTTPException(status_code=422, detail="year_min cannot be greater than year_max")
-    if rating_min is not None and rating_max is not None and rating_min > rating_max:
-        raise HTTPException(status_code=422, detail="rating_min cannot be greater than rating_max")
-    if rating_min is not None and not 0 <= rating_min <= 10:
-        raise HTTPException(status_code=422, detail="rating_min must be between 0 and 10")
-    if rating_max is not None and not 0 <= rating_max <= 10:
-        raise HTTPException(status_code=422, detail="rating_max must be between 0 and 10")
-
-    # TMDB's discover endpoint supports the complete filter set, including
-    # text, cast, and crew.  Use search only for a plain title lookup because
-    # /search/movie silently ignores the other filters.
-    has_discovery_filters = any((genre_ids, year_min, year_max, rating_min is not None,
-                                 rating_max is not None, cast, director, language, region,
-                                 include_adult))
-    use_discover = not query or has_discovery_filters
-    params: Dict[str, Any] = {
-        "api_key": TMDB_API_KEY,
-        "page": page,
-        "sort_by": sort_by,
-        "include_adult": include_adult,
-    }
-
-    if region:
-        params["region"] = region.upper()
-    if language:
-        params["with_original_language"] = language.lower()
-    
-    if cast:
-        cast_id = await get_person_id(cast)
-        if cast_id:
-            params["with_cast"] = cast_id
-    if director:
-        director_id = await get_person_id(director)
-        if director_id:
-            params["with_crew"] = director_id
-
-    if use_discover:
-        if query:
-            params["with_text_query"] = query
-        if genre_ids:
-            params["with_genres"] = ",".join(map(str, genre_ids))
-        if year_min:
-            params["primary_release_date.gte"] = f"{year_min}-01-01"
-        if year_max:
-            params["primary_release_date.lte"] = f"{year_max}-12-31"
-        if rating_min is not None:
-            params["vote_average.gte"] = rating_min
-        if rating_max is not None:
-            params["vote_average.lte"] = rating_max
-    else:
-        params["query"] = query
-
-    # 3. Generate cache key
-    # Keep disabled-mode responses separate from live TMDB responses.  This
-    # matters when a process starts without a key and is later configured (and
-    # also prevents a cached empty response masking a healthy TMDB result).
-    cache_params = {key: value for key, value in params.items() if key != "api_key"}
-    cache_key = indexed_cache_key(
-        "advanced-search-tmdb" if TMDB_API_KEY else "advanced-search-local",
-        cache_params,
-    )
-    cached = await cache_get(cache_key)
-    if cached is not None:
-        logger.info(f"Returning cached advanced search for {query or 'filters'}")
-        return AdvancedSearchResponse.model_validate(cached) if isinstance(cached, dict) else cached
-
-    # 4. Execute TMDB API call
-    search_results = []
-    total_results = 0
-    if TMDB_API_KEY:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            try:
-                url = ("https://api.themoviedb.org/3/discover/movie" if use_discover
-                       else "https://api.themoviedb.org/3/search/movie")
-                
-                response = await client.get(url, params=params)
-                if response.status_code == 200:
-                    data = response.json()
-                    raw_results = data.get("results", [])
-                    total_results = int(data.get("total_results", len(raw_results)))
-                    
-                    # Format results
-                    for r in raw_results[:limit]:
-                        genre_names = [TMDB_GENRES.get(gid, "Unknown") for gid in r.get("genre_ids", [])]
-                        search_results.append(MovieResponse(
-                            id=r.get("id"),
-                            name=r.get("title", ""),
-                            year=int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
-                            category="Search Result",
-                            genre=", ".join(genre_names) if genre_names else "Movie",
-                            description=r.get("overview"),
-                            rating=round(r.get("vote_average", 0.0), 1),
-                            poster_url=f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get("poster_path") else None,
-                            box_office_millions=None
-                        ))
-                else:
-                    logger.warning(f"TMDB API returned {response.status_code}")
-                    
-            except Exception as e:
-                logger.error(f"Error in advanced search: {e}")
-                raise HTTPException(status_code=500, detail="Search failed")
-
-    # 5. Reuse warm recommendations; otherwise populate them in the
-    # background so the search response is not held up by a second TMDB call.
-    recommendations = []
-    if search_results:
-        top_match_id = search_results[0].id
-        if top_match_id:
-            rec_cache_key = indexed_cache_key(
-                "tmdb-recommendations", {"tmdb_id": top_match_id, "top_n": 10}
-            )
-            cached_recs = await cache_get(rec_cache_key)
-            if cached_recs is not None:
-                recommendations = [MovieResponse(**r) for r in cached_recs]
-            elif TMDB_API_KEY:
-                recommendation_task = schedule_recommendation_warm(top_match_id, top_n=10)
-                # A mocked/already-local task can finish in the same event
-                # loop turn; real network work continues after the response.
-                await asyncio.sleep(0)
-                if recommendation_task.done() and not recommendation_task.cancelled():
-                    recs = recommendation_task.result()
-                    recommendations = [MovieResponse(**r) for r in recs]
-    
-    # 6. Build response
-    filters = AdvancedSearchFilters(
+    return await _execute_advanced_search(
+        request=request,
         query=query,
-        genres=genre_list if genre_list else None,
+        keywords=keywords,
+        genres=genres,
         year_min=year_min,
         year_max=year_max,
         rating_min=rating_min,
@@ -1904,23 +2109,12 @@ async def advanced_search(
         cast=cast,
         director=director,
         language=language,
-        region=region.upper() if region else None,
+        region=region,
         include_adult=include_adult,
-        sort_by=sort_by
+        sort_by=sort_by,
+        page=page,
+        limit=limit,
     )
-    
-    response = AdvancedSearchResponse(
-        search_results=search_results,
-        recommendations=recommendations,
-        filters_used=filters,
-        total_results=total_results,
-        source="TMDB"
-    )
-    
-    # Cache for 1 hour
-    await cache_set(cache_key, response.model_dump(), expire=3600)
-    
-    return response
 
 @app.post("/api/movies/smart-search", response_model=AdvancedSearchResponse)
 @limiter.limit("15/minute")
@@ -1934,10 +2128,10 @@ async def smart_search(
     Example: "sci-fi action movies from 2015 to 2020 with rating above 7"
     """
     query_text = (body.search_query if body and body.search_query else search_query) or ""
-    
+
     filters = extract_filters_from_text(query_text)
-    
-    return await advanced_search(
+
+    return await _execute_advanced_search(
         request=request,
         query=filters.get("query"),
         genres=",".join(filters.get("genres", [])) if filters.get("genres") else None,
@@ -1961,10 +2155,12 @@ async def get_featured_movies(request: Request):
     if cached is not None:
         return FeaturedResponse(latest_movies=[MovieResponse(**m) for m in cached.get("latest", [])], old_movies=[MovieResponse(**m) for m in cached.get("old", [])])
 
-    async with httpx.AsyncClient(timeout=8.0) as client:
+    async with tmdb_client_session(timeout=8.0) as client:
         try:
-            pop_resp = await client.get("https://api.themoviedb.org/3/movie/popular", params={"api_key": TMDB_API_KEY, "page": 1})
-            top_resp = await client.get("https://api.themoviedb.org/3/movie/top_rated", params={"api_key": TMDB_API_KEY, "page": 1})
+            pop_resp, top_resp = await asyncio.gather(
+                client.get("https://api.themoviedb.org/3/movie/popular", params={"api_key": TMDB_API_KEY, "page": 1}),
+                client.get("https://api.themoviedb.org/3/movie/top_rated", params={"api_key": TMDB_API_KEY, "page": 1}),
+            )
         except Exception:
             logger.exception("Failed to fetch TMDB for featured/top")
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to fetch TMDB data")
@@ -1984,7 +2180,7 @@ async def get_featured_movies(request: Request):
         latest_movies.append({
             "id": r.get("id"),
             "name": r.get("title"),
-            "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
+            "year": _parse_release_year(r.get("release_date")),
             "description": r.get("overview"),
             "category": "Trending",
             "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
@@ -1996,7 +2192,7 @@ async def get_featured_movies(request: Request):
         old_movies.append({
             "id": r.get("id"),
             "name": r.get("title"),
-            "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
+            "year": _parse_release_year(r.get("release_date")),
             "description": r.get("overview"),
             "category": "Top",
             "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
@@ -2021,7 +2217,7 @@ async def get_top_movies(request: Request, limit: int = Query(10, ge=1, le=50)):
     if cached is not None:
         return [MovieResponse(**m) for m in cached]
 
-    async with httpx.AsyncClient(timeout=8.0) as client:
+    async with tmdb_client_session(timeout=8.0) as client:
         try:
             resp = await client.get("https://api.themoviedb.org/3/movie/top_rated", params={"api_key": TMDB_API_KEY, "page": 1})
         except Exception:
@@ -2041,7 +2237,7 @@ async def get_top_movies(request: Request, limit: int = Query(10, ge=1, le=50)):
         top_movies.append({
             "id": r.get("id"),
             "name": r.get("title"),
-            "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
+            "year": _parse_release_year(r.get("release_date")),
             "description": r.get("overview"),
             "category": "Top",
             "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
@@ -2057,7 +2253,7 @@ async def get_top_movies(request: Request, limit: int = Query(10, ge=1, le=50)):
 
 @app.get("/api/movies/{movie_id}/trailer", response_model=TrailerResponse)
 @limiter.limit("20/minute")
-async def get_movie_trailer(request: Request, movie_id: int):
+async def get_movie_trailer(request: Request, movie_id: int = Path(..., ge=1)):
     if not TMDB_API_KEY:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2072,7 +2268,7 @@ async def get_movie_trailer(request: Request, movie_id: int):
     url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos"
 
     try:
-        async with httpx.AsyncClient(timeout=7.0) as client:
+        async with tmdb_client_session(timeout=7.0) as client:
             response = await client.get(url, params={"api_key": TMDB_API_KEY})
     except httpx.RequestError:
         logger.exception("Failed to reach TMDB trailer endpoint for movie_id=%s", movie_id)
@@ -2119,7 +2315,9 @@ async def get_movie_stream_url(request: Request, movie_id: str):
     This bypasses the need to host video files locally.
     """
     clean_id = str(movie_id).strip()
-    
+    if not clean_id:
+        raise HTTPException(status_code=422, detail="movie_id cannot be empty")
+
     stream_url = f"https://vidlink.pro/movie/{clean_id}"
     fallback_url = f"https://nontongo.win/movie/{clean_id}"
 
@@ -2142,7 +2340,7 @@ async def get_movie_downloads(request: Request, movie_id: str, title: Optional[s
         raise HTTPException(status_code=422, detail="movie_id cannot be empty")
     target_title = title.strip() if title else None
 
-    if not THENKIRI_ENABLED:
+    if not THENKIRI_ENABLED or thenkiri_client is None:
         return MovieDownloadsResponse(
             movie_id=clean_id,
             title=target_title or clean_id,
@@ -2156,14 +2354,11 @@ async def get_movie_downloads(request: Request, movie_id: str, title: Optional[s
     if not target_title:
         try:
             if clean_id.isdigit():
-                num_id = int(clean_id)
-                movie_recommender._update_movies_map_if_needed()
-                for m in movie_recommender._movies_map.values():
-                    if m.get("id") == num_id or m.get("movieId") == num_id:
-                        target_title = m.get("name")
-                        break
+                local_match = await asyncio.to_thread(_get_local_movie_by_id, int(clean_id))
+                if local_match:
+                    target_title = local_match.get("name")
             if not target_title and TMDB_API_KEY:
-                async with httpx.AsyncClient(timeout=4.0) as client:
+                async with tmdb_client_session(timeout=4.0) as client:
                     resp = await client.get(
                         f"https://api.themoviedb.org/3/movie/{clean_id}",
                         params={"api_key": TMDB_API_KEY}
@@ -2177,12 +2372,11 @@ async def get_movie_downloads(request: Request, movie_id: str, title: Optional[s
         target_title = clean_id
 
     # Check cache first (30 minutes)
-    # The title affects the upstream search result, so it must be part of the
-    # cache key. Otherwise a caller can receive another title's download page
-    # when the same external ID is requested with a different title.
+    # The normalized title affects the upstream search result, so it must be
+    # part of the cache key.
     cache_key = indexed_cache_key("movie-downloads", {
         "movie_id": clean_id,
-        "title": target_title,
+        "title": target_title.casefold(),
     })
     cached_val = await cache_get(cache_key)
     if cached_val:
@@ -2242,7 +2436,7 @@ async def get_tv_download_options(
 ):
     """Get download options for a TV series, preferring TV-specific results."""
     target_title = title.strip()
-    if not THENKIRI_ENABLED:
+    if not THENKIRI_ENABLED or thenkiri_client is None:
         return TVDownloadResponse(
             series_id=series_id,
             series_title=target_title,
@@ -2252,7 +2446,7 @@ async def get_tv_download_options(
 
     cache_key = indexed_cache_key("tv-downloads", {
         "series_id": series_id,
-        "title": target_title,
+        "title": target_title.casefold(),
     })
     cached = await cache_get(cache_key)
     if cached is not None:
@@ -2321,7 +2515,7 @@ async def resolve_movie_download(request: Request, body: DownloadResolveRequest)
 
 @app.get("/api/movies/{movie_id}/recommendations", response_model=TMDBRecommendationsResponse)
 @limiter.limit("20/minute")
-async def get_movie_recommendations(request: Request, movie_id: int):
+async def get_movie_recommendations(request: Request, movie_id: int = Path(..., ge=1)):
     if not TMDB_API_KEY:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2336,51 +2530,55 @@ async def get_movie_recommendations(request: Request, movie_id: int):
 
     url = f"https://api.themoviedb.org/3/movie/{clean_id}/recommendations"
 
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url, params={"api_key": TMDB_API_KEY})
-    except httpx.RequestError:
-        logger.exception("Failed to reach TMDB recommendations endpoint for movie_id=%s", clean_id)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to fetch recommendations from TMDB"
-        )
+    async def _fetch():
+        try:
+            async with tmdb_client_session(timeout=10.0) as client:
+                response = await client.get(url, params={"api_key": TMDB_API_KEY})
+        except httpx.RequestError:
+            logger.exception("Failed to reach TMDB recommendations endpoint for movie_id=%s", clean_id)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch recommendations from TMDB"
+            )
 
-    if response.status_code == status.HTTP_404_NOT_FOUND:
-        raise HTTPException(status_code=404, detail="Movie not found on TMDB")
+        if response.status_code == status.HTTP_404_NOT_FOUND:
+            raise HTTPException(status_code=404, detail="Movie not found on TMDB")
 
-    if response.status_code != status.HTTP_200_OK:
-        logger.warning(
-            "TMDB recommendations lookup failed for movie_id=%s with status=%s",
-            clean_id,
-            response.status_code,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to fetch recommendations from TMDB"
-        )
+        if response.status_code != status.HTTP_200_OK:
+            logger.warning(
+                "TMDB recommendations lookup failed for movie_id=%s with status=%s",
+                clean_id,
+                response.status_code,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch recommendations from TMDB"
+            )
 
-    try:
-        raw_results = response.json().get("results", [])
-    except ValueError:
-        logger.warning("TMDB returned invalid JSON for movie_id=%s recommendations lookup", clean_id)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Invalid recommendations response from TMDB"
-        )
+        try:
+            raw_results = response.json().get("results", [])
+        except ValueError:
+            logger.warning("TMDB returned invalid JSON for movie_id=%s recommendations lookup", clean_id)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Invalid recommendations response from TMDB"
+            )
 
-    recommendations = [
-        TMDBRecommendationItem(
-            id=m.get("id"),
-            name=m.get("title"),
-            poster_url=f"https://image.tmdb.org/t/p/w500{m.get('poster_path')}" if m.get("poster_path") else None,
-            year=(m.get("release_date") or "0000")[:4],
-            rating=m.get("vote_average"),
-        )
-        for m in raw_results[:10]
-    ]
+        recommendations = [
+            {
+                "id": m.get("id"),
+                "name": m.get("title"),
+                "poster_url": f"https://image.tmdb.org/t/p/w500{m.get('poster_path')}" if m.get("poster_path") else None,
+                "year": (m.get("release_date") or "0000")[:4],
+                "rating": m.get("vote_average"),
+            }
+            for m in raw_results[:10]
+        ]
 
-    await cache_set(cache_key, recommendations, expire=86400)  # Cache recommendations for 24 hours
+        await cache_set(cache_key, recommendations, expire=86400)
+        return recommendations
+
+    recommendations = await coalesced_tmdb_call(cache_key, _fetch)
     return TMDBRecommendationsResponse(movies=recommendations)
 
 @app.get("/api/genres", response_model=List[GenreResponse])
@@ -2407,8 +2605,8 @@ async def get_categories(request: Request):
 @limiter.limit("20/minute")
 async def get_favorites(request: Request):
     try:
-        user_ip = request.client.host if request.client else "unknown"
-        _, fav_movies = build_user_favorite_movies(user_ip)
+        user_ip = get_client_ip(request)
+        _, fav_movies = await async_build_user_favorite_movies(user_ip)
         return [MovieResponse(**movie) for movie in fav_movies]
     except Exception as e:
         logger.exception("Error getting favorites")
@@ -2418,19 +2616,19 @@ async def get_favorites(request: Request):
 @limiter.limit("5/minute")
 async def add_to_favorites(request: Request, favorite: FavoriteRequest):
     try:
-        user_ip = request.client.host if request.client else "unknown"
+        user_ip = get_client_ip(request)
         name, year = favorite.name.strip(), favorite.year
         if not name:
             raise HTTPException(status_code=422, detail="Movie name cannot be empty")
 
         # Always track for personalization (works for both local-dataset and TMDB-only titles)
-        add_user_favorite_key(user_ip, name, year)
-        update_user_preferences_from_favorites(user_ip)
+        await async_add_user_favorite_key(user_ip, name, year)
+        await async_update_user_preferences_from_favorites(user_ip)
 
         # Only try to write to the global favorites file if the movie exists locally
-        movie_recommender._update_movies_map_if_needed()
+        await asyncio.to_thread(movie_recommender._update_movies_map_if_needed)
         if (name.lower(), year) in movie_recommender._movies_map:
-            success = add_favorite(name, year, FAVORITES_FILE)
+            success = await asyncio.to_thread(add_favorite, name, year, FAVORITES_FILE)
             if success:
                 return {"message": "Added to favorites"}
             return {"message": "Already in favorites"}
@@ -2463,21 +2661,21 @@ async def remove_from_favorites(
         name = name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="Movie name cannot be empty")
-        user_ip = request.client.host if request.client else "unknown"
+        user_ip = get_client_ip(request)
 
-        user_favorite_keys = get_user_favorite_keys(user_ip)
+        user_favorite_keys = await async_get_user_favorite_keys(user_ip)
         normalized_key = (name.strip().lower(), year)
         if not any((str(saved_name).strip().lower(), saved_year) == normalized_key
                    for saved_name, saved_year in user_favorite_keys):
             raise HTTPException(status_code=404, detail="Not found in favorites")
 
         # Remove from the user's profile regardless of global-file state.
-        remove_user_favorite_key(user_ip, name, year)
-        update_user_preferences_from_favorites(user_ip)
+        await async_remove_user_favorite_key(user_ip, name, year)
+        await async_update_user_preferences_from_favorites(user_ip)
 
         # Global favorites are best-effort; the IP profile is authoritative
         # for personalization and has already been updated.
-        remove_favorite(name, year, FAVORITES_FILE)
+        await asyncio.to_thread(remove_favorite, name, year, FAVORITES_FILE)
         return {"message": "Removed from favorites"}
     except HTTPException:
         raise
@@ -2488,7 +2686,7 @@ async def remove_from_favorites(
 @app.get("/api/health")
 @limiter.limit("60/minute")
 async def health_check(request: Request):
-    refresh_favorites_state()
+    await async_refresh_favorites_state()
     return {
         "status": "healthy",
         "movies_count": None,
@@ -2501,7 +2699,7 @@ async def health_check(request: Request):
 @limiter.limit("20/minute")
 async def get_statistics(request: Request):
     try:
-        refresh_favorites_state()
+        await async_refresh_favorites_state()
         stats = {
             "total_movies": None,
             "favorites_count": len(get_favorite_entries()),
@@ -2509,7 +2707,7 @@ async def get_statistics(request: Request):
             "available_categories": 0
         }
         if _HAS_CSV_STATS:
-            csv_stats = get_csv_statistics()
+            csv_stats = await asyncio.to_thread(get_csv_statistics)
             stats["csv_data"] = csv_stats
         return stats
     except Exception as e:
@@ -2520,7 +2718,7 @@ async def get_statistics(request: Request):
 @limiter.limit("30/minute")
 async def get_watch_providers(
     request: Request,
-    movie_id: int, 
+    movie_id: int = Path(..., ge=1),
     country_code: str = Query(default="US", description="ISO 3166-1 country code (e.g., US, GB, NG)")
 ):
     """
@@ -2531,22 +2729,22 @@ async def get_watch_providers(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="TMDB integration is not configured"
         )
-    
+
     clean_id = str(movie_id).strip()
-    cache_key = f"watch_providers_{clean_id}_{country_code}"
+    normalized_country = country_code.strip().upper() or "US"
+    cache_key = f"watch_providers_{clean_id}_{normalized_country}"
     cached_result = await cache_get(cache_key)
     if cached_result is not None:
-        return cached_result
-    
+        return WatchProvidersResponse.model_validate(cached_result) if isinstance(cached_result, dict) else cached_result
+
     # 1. Fetch Movie Details (to get the title) AND Watch Providers at the same time
-    import asyncio
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with tmdb_client_session(timeout=10.0) as client:
         details_task = client.get(
-            f"https://api.themoviedb.org/3/movie/{clean_id}", 
+            f"https://api.themoviedb.org/3/movie/{clean_id}",
             params={"api_key": TMDB_API_KEY}
         )
         providers_task = client.get(
-            f"https://api.themoviedb.org/3/movie/{clean_id}/watch/providers", 
+            f"https://api.themoviedb.org/3/movie/{clean_id}/watch/providers",
             params={"api_key": TMDB_API_KEY}
         )
         try:
@@ -2557,10 +2755,10 @@ async def get_watch_providers(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Failed to fetch data from TMDB"
             )
-            
+
     if details_response.status_code == status.HTTP_404_NOT_FOUND:
         raise HTTPException(status_code=404, detail="Movie not found on TMDB")
-        
+
     if details_response.status_code != 200 or providers_response.status_code != 200:
         logger.warning(
             "TMDB fetch failed for movie_id=%s. Details status=%s, Providers status=%s",
@@ -2572,41 +2770,44 @@ async def get_watch_providers(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to fetch data from TMDB"
         )
-        
+
     movie_data = details_response.json()
     providers_data = providers_response.json()
-    
+
     # Get the movie title and clean it for a URL (replace spaces with +)
     movie_title = movie_data.get("title", "movies")
     search_query = movie_title.replace(" ", "+")
-    
-    # 2. Create your dynamic Amazon Affiliate Link 💰
+
+    # 2. Create your dynamic Amazon Affiliate Link
     AMAZON_TAG = "phloxmovies20-20"
     amazon_link = f"https://www.amazon.com/s?k={search_query}&tag={AMAZON_TAG}"
-    
+
     # 3. Process the providers
     results = providers_data.get("results", {})
-    country_data = results.get(country_code, {})
-    
+    country_data = results.get(normalized_country, {})
+
     providers_list = []
     categories = {"flatrate": "stream", "rent": "rent", "buy": "buy"}
-    
+
     for tmdb_category, our_type in categories.items():
         if tmdb_category in country_data:
             for provider in country_data[tmdb_category]:
-                prov_id = provider["provider_id"]
-                
+                prov_id = provider.get("provider_id")
+                if prov_id is None:
+                    continue
+
                 # If it's Amazon Video (ID 10), use your dynamic affiliate link!
                 # Otherwise, use the default TMDB link.
-                if prov_id == 10: 
+                if prov_id == 10:
                     final_link = amazon_link
                 else:
                     final_link = country_data.get("link", "#")
-                
+
+                logo_path = provider.get("logo_path")
                 providers_list.append(WatchProviderItem(
                     provider_id=prov_id,
-                    provider_name=provider["provider_name"],
-                    logo_url=f"https://image.tmdb.org/t/p/original{provider['logo_path']}",
+                    provider_name=provider.get("provider_name", "Unknown"),
+                    logo_url=f"https://image.tmdb.org/t/p/original{logo_path}" if logo_path else "",
                     link=final_link,
                     type=our_type
                 ))
@@ -2614,18 +2815,18 @@ async def get_watch_providers(
     result = WatchProvidersResponse(
         movie_id=int(clean_id),
         movie_title=movie_title,
-        country=country_code,
+        country=normalized_country,
         providers=providers_list
     )
-    
-    # Cache for 24 hours
-    await cache_set(cache_key, result, expire=86400)
-    
+
+    # Cache serialized dict for 24 hours
+    await cache_set(cache_key, result.model_dump(), expire=86400)
+
     return result
 
 @app.get("/api/movies/{name}/{year}", response_model=MovieResponse)
 @limiter.limit("30/minute")
-async def get_movie_details(request: Request, name: str, year: int):
+async def get_movie_details(request: Request, name: str, year: int = Path(..., ge=1888, le=2100)):
     try:
         if not TMDB_API_KEY:
             raise HTTPException(status_code=503, detail="TMDB integration is not configured")
@@ -2636,7 +2837,7 @@ async def get_movie_details(request: Request, name: str, year: int):
         movie = {
             "id": m.get("id"),
             "name": m.get("title"),
-            "year": int((m.get("release_date") or "0000")[:4]) if m.get("release_date") else 0,
+            "year": _parse_release_year(m.get("release_date")),
             "description": m.get("overview"),
             "category": "TMDB",
             "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in m.get("genre_ids", [])]) if m.get("genre_ids") else "Movie",
@@ -2656,7 +2857,7 @@ async def get_movie_details(request: Request, name: str, year: int):
 async def get_similar_movies_endpoint(
     request: Request,
     name: str,
-    year: int,
+    year: int = Path(..., ge=1888, le=2100),
     limit: int = Query(8, ge=1, le=20)
 ):
     """
@@ -2691,7 +2892,7 @@ async def get_similar_movies_endpoint(
             based_on={
                 "query": name,
                 "matched_title": tmdb_movie.get("title"),
-                "matched_year": int((tmdb_movie.get("release_date") or "0000")[:4]) if tmdb_movie.get("release_date") else year,
+                "matched_year": _parse_release_year(tmdb_movie.get("release_date")) or year,
                 "source": "tmdb"
             },
             total_available=len(recommendations)
@@ -2758,7 +2959,7 @@ async def recommend_by_title(
 async def recommend_content_by_title(
     request: Request,
     title: str = Query(..., description="Movie title to base recommendations on"),
-    metric: str = Query("weighted", description="Similarity metric: weighted, jaccard, cosine"),
+    metric: Literal["weighted", "jaccard", "cosine"] = Query("weighted", description="Similarity metric: weighted, jaccard, cosine"),
     top_n: int = Query(8, ge=1, le=50)
 ):
     """
@@ -2767,20 +2968,35 @@ async def recommend_content_by_title(
     try:
         import movie_recommender as mr
 
+        clean_title = title.strip()
+        if not clean_title:
+            raise HTTPException(status_code=400, detail="Title is required")
+
+        cache_key = indexed_cache_key("content-by-title", {
+            "title": clean_title.casefold(),
+            "metric": metric,
+            "top_n": top_n,
+            "dataset_len": len(mr.movies),
+            "has_tmdb": bool(TMDB_API_KEY),
+        })
+        cached = await cache_get(cache_key)
+        if cached is not None:
+            return RecommendationsResponse.model_validate(cached)
+
         # 1) Try local dataset match first
-        local_matches = mr.find_matches(title, max_results=5)
+        local_matches = await asyncio.to_thread(mr.find_matches, clean_title, max_results=5)
         if local_matches:
             target = local_matches[0]
             source = "local"
         else:
             # 2) Fallback to TMDB lookup to construct a target movie
-            results = await tmdb_search_movie(title, limit=5)
+            results = await tmdb_search_movie(clean_title, limit=5)
             if not results:
                 raise HTTPException(status_code=404, detail="Movie not found (local or TMDB)")
             m = results[0]
             target = {
                 "name": m.get("title"),
-                "year": int((m.get("release_date") or "0000")[:4]) if m.get("release_date") else 0,
+                "year": _parse_release_year(m.get("release_date")),
                 "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in m.get("genre_ids", [])]) if m.get("genre_ids") else "Movie",
                 "box_office_millions": None,
                 "rating": round(m.get("vote_average", 0.0), 1),
@@ -2790,25 +3006,27 @@ async def recommend_content_by_title(
             source = "tmdb"
 
         # 3) Candidates: use local dataset (movie_recommender.movies)
-        candidates = list(mr.movies)
-        recommendations_raw = mr.get_content_recommendations(target, candidates, metric=metric, limit=top_n)
+        recommendations_raw = await asyncio.to_thread(
+            mr.get_content_recommendations, target, list(mr.movies), metric=metric, limit=top_n
+        )
 
+        allowed_fields = {'id', 'name', 'year', 'category', 'genre', 'description', 'box_office_millions', 'rating', 'poster_url'}
         recommendations = [
             RecommendationResponse(
-                movie=MovieResponse(**{k: v for k, v in r.items() if k in {
-                    'id','name','year','category','genre','description','box_office_millions','rating','poster_url'
-                }}),
+                movie=MovieResponse(**{k: v for k, v in r.items() if k in allowed_fields}),
                 similarity_score=r.get('similarity_score', 0.0),
                 match_reason=r.get('match_reason', '')
             )
             for r in recommendations_raw
         ]
 
-        return RecommendationsResponse(
+        response = RecommendationsResponse(
             recommendations=recommendations,
             based_on={"query": title, "matched_source": source, "metric": metric},
             total_available=len(recommendations)
         )
+        await cache_set(cache_key, response.model_dump(), expire=1800)
+        return response
     except HTTPException:
         raise
     except Exception:
@@ -2820,54 +3038,67 @@ async def recommend_content_by_title(
 @limiter.limit("30/minute")
 async def personalized_content_recommendations(
     request: Request,
-    metric: str = Query("weighted", description="Similarity metric: weighted, jaccard, cosine"),
+    metric: Literal["weighted", "jaccard", "cosine"] = Query("weighted", description="Similarity metric: weighted, jaccard, cosine"),
     top_n: int = Query(10, ge=1, le=50),
     include_viewed: bool = Query(False, description="Include movies already in user's favorites")
 ):
     """
     Personalized content-based recommendations using the user's favorites and the local dataset.
     """
-    user_ip = request.client.host if request.client else "unknown"
+    user_ip = get_client_ip(request)
     try:
         import movie_recommender as mr
 
-        # Personalization is scoped to the requesting user.  The JSON file is
-        # a legacy global persistence store and must not be used as the seed
-        # set for this endpoint.
-        _, favorite_movies = build_user_favorite_movies(user_ip)
+        fav_keys, favorite_movies = await async_build_user_favorite_movies(user_ip)
         if not favorite_movies:
-            # If no local favorites exist, fall back to TMDB-based personalized recommendations
             raise HTTPException(status_code=404, detail="No favorites found for user; add favorites first")
 
+        cache_key = indexed_cache_key("content-personalized", {
+            "fav_keys": sorted((str(n).lower(), y) for n, y in fav_keys),
+            "metric": metric,
+            "top_n": top_n,
+            "include_viewed": include_viewed,
+            "dataset_len": len(mr.movies),
+        })
+        cached = await cache_get(cache_key)
+        if cached is not None:
+            return RecommendationsResponse.model_validate(cached)
+
         candidates = list(mr.movies)
+        recommendations_raw = await asyncio.to_thread(
+            mr.get_personalized_content_recommendations, favorite_movies, candidates, metric=metric, limit=top_n
+        )
 
-        recommendations_raw = mr.get_personalized_content_recommendations(favorite_movies, candidates, metric=metric, limit=top_n)
+        if include_viewed:
+            seen_keys = {(str(r.get('name', '')).strip().lower(), r.get('year')) for r in recommendations_raw}
+            fav_key_set = {(str(f['name']).strip().lower(), f['year']) for f in favorite_movies}
+            for c in candidates:
+                c_key = (str(c.get('name', '')).strip().lower(), c.get('year'))
+                if c_key in fav_key_set and c_key not in seen_keys:
+                    c_copy = c.copy()
+                    c_copy['similarity_score'] = 1.0
+                    c_copy['match_reason'] = "Already in your favorites"
+                    recommendations_raw.append(c_copy)
+            recommendations_raw.sort(key=lambda x: x.get('similarity_score', 0.0), reverse=True)
+            recommendations_raw = recommendations_raw[:top_n]
 
-        # Optionally filter out viewed/favorited movies
-        fav_keys = {(f['name'].lower(), f['year']) for f in favorite_movies}
-        filtered = []
-        for r in recommendations_raw:
-            key = (r.get('name', '').lower(), r.get('year'))
-            if not include_viewed and key in fav_keys:
-                continue
-            filtered.append(r)
-
+        allowed_fields = {'id', 'name', 'year', 'category', 'genre', 'description', 'box_office_millions', 'rating', 'poster_url'}
         recommendations = [
             RecommendationResponse(
-                movie=MovieResponse(**{k: v for k, v in r.items() if k in {
-                    'id','name','year','category','genre','description','box_office_millions','rating','poster_url'
-                }}),
+                movie=MovieResponse(**{k: v for k, v in r.items() if k in allowed_fields}),
                 similarity_score=r.get('similarity_score', 0.0),
                 match_reason=r.get('match_reason', '')
             )
-            for r in filtered
+            for r in recommendations_raw
         ]
 
-        return RecommendationsResponse(
+        response = RecommendationsResponse(
             recommendations=recommendations,
             based_on={"source": "local_favorites", "favorites_count": len(favorite_movies), "metric": metric},
             total_available=len(recommendations)
         )
+        await cache_set(cache_key, response.model_dump(), expire=1800)
+        return response
     except HTTPException:
         raise
     except Exception:
@@ -2884,27 +3115,25 @@ async def get_personalized_recommendations(
 ):
     """
     Get personalized movie recommendations using hybrid strategy.
-    
-    Strategy:
-    1. Get user's favorite movies (local dataset)
-    2. For each favorite, pull TMDB recommendations
-    3. Collect a big candidate pool from TMDB
-    4. Score the pool against user's favorites using content-based filtering
-    5. Return top results re-ranked by content similarity
     """
-    user_ip = request.client.host if request.client else "unknown"
-    
+    user_ip = get_client_ip(request)
+
     try:
         if not TMDB_API_KEY:
             raise HTTPException(status_code=503, detail="TMDB integration is not configured")
 
         # 1. Get all of this user's favorite keys. Favorites outside the local
         # dataset remain valid seeds and are resolved through TMDB below.
-        fav_keys, favorite_movies = build_user_favorite_movies(user_ip)
-        
+        fav_keys, favorite_movies = await async_build_user_favorite_movies(user_ip)
+
         if not favorite_movies:
+            fallback_cache_key = f"personalized_no_favs_top_{limit}_v1"
+            cached_fallback = await cache_get(fallback_cache_key)
+            if cached_fallback is not None:
+                return RecommendationsResponse.model_validate(cached_fallback)
+
             # No favorites, fallback to TMDB popular
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with tmdb_client_session(timeout=8.0) as client:
                 try:
                     resp = await client.get("https://api.themoviedb.org/3/movie/top_rated", params={"api_key": TMDB_API_KEY, "page": 1})
                 except Exception:
@@ -2916,14 +3145,14 @@ async def get_personalized_recommendations(
                     raw = resp.json().get("results", [])[:limit]
                 except ValueError:
                     raise HTTPException(status_code=502, detail="Invalid TMDB response")
-                
+
                 recommendations = []
                 for r in raw:
                     recommendations.append({
                         "movie": {
                             "id": r.get("id"),
                             "name": r.get("title"),
-                            "year": int((r.get("release_date") or "0000")[:4]) if r.get("release_date") else 0,
+                            "year": _parse_release_year(r.get("release_date")),
                             "category": "TMDB",
                             "genre": ", ".join([TMDB_GENRES.get(g, "Movie") for g in r.get("genre_ids", [])]) if r.get("genre_ids") else "Movie",
                             "box_office_millions": None,
@@ -2934,18 +3163,20 @@ async def get_personalized_recommendations(
                         "similarity_score": r.get("vote_average", 0.0) / 10.0,
                         "match_reason": "Popular on TMDB (no favorites yet)"
                     })
-                
-                return RecommendationsResponse(
+
+                fallback_resp = RecommendationsResponse(
                     recommendations=recommendations[:limit],
                     based_on={"source": "tmdb_popular", "favorites_count": 0},
                     total_available=len(recommendations)
                 )
+                await cache_set(fallback_cache_key, fallback_resp.model_dump(), expire=1800)
+                return fallback_resp
 
         # 2. For each favorite, pull TMDB recommendations
-        # Check cache first
+        sorted_fav_keys = sorted(list(fav_keys), key=lambda item: (str(item[0]).lower(), item[1]))
         cache_key = indexed_cache_key("personalized-recommendations", {
             "user_ip": user_ip,
-            "fav_keys": sorted(list(fav_keys)),
+            "fav_keys": sorted_fav_keys,
             "limit": limit,
             "include_viewed": include_viewed
         })
@@ -2964,13 +3195,14 @@ async def get_personalized_recommendations(
             tmdb_id = search_results[0].get("id")
             if not tmdb_id:
                 return []
-            # Get both recommendations and similar movies for broader pool
-            recs = await tmdb_get_recommendations(tmdb_id, top_n=15, client=client)
-            similar = await tmdb_get_similar(tmdb_id, top_n=15, client=client)
+            recs, similar = await asyncio.gather(
+                tmdb_get_recommendations(tmdb_id, top_n=15, client=client),
+                tmdb_get_similar(tmdb_id, top_n=15, client=client),
+            )
             return recs + similar
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            tasks = [get_recs_for_favorite(name, year, client) for name, year in list(fav_keys)[:5]]
+        async with tmdb_client_session(timeout=15.0) as client:
+            tasks = [get_recs_for_favorite(name, year, client) for name, year in sorted_fav_keys[:5]]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for res in results:
                 if isinstance(res, Exception) or not res:
@@ -2983,13 +3215,11 @@ async def get_personalized_recommendations(
 
         # 3. Collect candidate pool (deduplicated)
         if not tmdb_candidates:
-            # Fallback to discover if no recommendations found
             tmdb_candidates = await tmdb_discover(limit=50)
 
         # 4. Convert candidates to content format and score with content-based filtering
         content_candidates = [convert_tmdb_to_content_format(c) for c in tmdb_candidates]
-        
-        # Score against user's favorites using personalized content recommendations
+
         scored_candidates = get_personalized_content_recommendations(
             favorite_movies=favorite_movies,
             candidate_movies=content_candidates,
@@ -2997,16 +3227,24 @@ async def get_personalized_recommendations(
             limit=len(content_candidates)
         )
 
-        # 5. Filter out already favorited movies if requested
-        fav_names_years = {(name.lower(), year) for name, year in fav_keys}
-        filtered_candidates = []
-        for candidate in scored_candidates:
-            if not include_viewed:
-                c_name = candidate.get('name', '')
-                c_year = candidate.get('year', 0)
-                if (c_name.lower(), c_year) in fav_names_years:
-                    continue
-            filtered_candidates.append(candidate)
+        # 5. Re-include favorited candidates when include_viewed=True, else keep filtered
+        fav_names_years = {(str(name).strip().lower(), year) for name, year in fav_keys}
+        if include_viewed:
+            present_keys = {(str(c.get('name', '')).strip().lower(), c.get('year', 0)) for c in scored_candidates}
+            for c in content_candidates:
+                c_key = (str(c.get('name', '')).strip().lower(), c.get('year', 0))
+                if c_key in fav_names_years and c_key not in present_keys:
+                    c_copy = c.copy()
+                    c_copy['similarity_score'] = 1.0
+                    c_copy['match_reason'] = "Already in your favorites"
+                    scored_candidates.append(c_copy)
+            scored_candidates.sort(key=lambda x: x.get('similarity_score', 0.0), reverse=True)
+            filtered_candidates = scored_candidates
+        else:
+            filtered_candidates = [
+                candidate for candidate in scored_candidates
+                if (str(candidate.get('name', '')).strip().lower(), candidate.get('year', 0)) not in fav_names_years
+            ]
 
         # Build recommendations response
         recommendations = [
@@ -3040,12 +3278,12 @@ async def get_personalized_recommendations(
             based_on=based_on,
             total_available=len(filtered_candidates)
         )
-        
+
         # Cache for 30 minutes
         await cache_set(cache_key, response.model_dump(), expire=1800)
-        
+
         return response
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -3056,50 +3294,37 @@ async def get_personalized_recommendations(
 @limiter.limit("20/minute")
 async def get_hybrid_recommendations_endpoint(
     request: Request,
-    tmdb_id: Optional[int] = Query(None, description="TMDB movie ID to base recommendations on"),
+    tmdb_id: Optional[int] = Query(None, ge=1, description="TMDB movie ID to base recommendations on"),
     genres: Optional[str] = Query(None, description="Comma-separated genre names"),
-    year_min: Optional[int] = Query(None, description="Minimum release year"),
-    year_max: Optional[int] = Query(None, description="Maximum release year"),
-    rating_min: Optional[float] = Query(None, description="Minimum rating"),
+    year_min: Optional[int] = Query(None, ge=1888, le=2100, description="Minimum release year"),
+    year_max: Optional[int] = Query(None, ge=1888, le=2100, description="Maximum release year"),
+    rating_min: Optional[float] = Query(None, ge=0.0, le=10.0, description="Minimum rating"),
     limit: int = Query(20, ge=1, le=50),
     tmdb_weight: float = Query(0.4, ge=0.0, le=1.0, description="Weight for TMDB popularity (0.0-1.0)"),
     content_weight: float = Query(0.6, ge=0.0, le=1.0, description="Weight for content score (0.0-1.0)")
 ):
     """
     Hybrid recommendations combining TMDB data with content-based scoring.
-    
-    This endpoint:
-    1. Fetches candidates from TMDB (recommendations/similar/discover)
-    2. Converts to content function format
-    3. Scores with content-based functions
-    4. Blends TMDB rank + content score
-    5. Returns re-ranked list
-    
-    Examples:
-    - /api/recommendations/hybrid?tmdb_id=550 (based on Fight Club)
-    - /api/recommendations/hybrid?genres=Action,Sci-Fi&year_min=2010
-    - /api/recommendations/hybrid?tmdb_weight=0.3&content_weight=0.7
     """
-    user_ip = request.client.host if request.client else "unknown"
-    
+    user_ip = get_client_ip(request)
+
+    if year_min is not None and year_max is not None and year_min > year_max:
+        raise HTTPException(status_code=422, detail="year_min cannot be greater than year_max")
+
     if not TMDB_API_KEY:
         raise HTTPException(status_code=503, detail="TMDB integration is not configured")
-    
+
     try:
         # Parse genres if provided
-        genre_list = [g.strip() for g in genres.split(',')] if genres else []
+        genre_list = [g.strip() for g in genres.split(',') if g.strip()] if genres else []
         genre_ids = get_genre_ids_from_names(genre_list) if genre_list else []
-        
+
         # Get user's favorite movies for personalization
-        fav_keys = get_user_favorite_keys(user_ip)
+        fav_keys = await async_get_user_favorite_keys(user_ip)
         favorite_movies = []
         if fav_keys:
-            _, favorite_movies = build_user_favorite_movies(user_ip)
+            _, favorite_movies = await asyncio.to_thread(_build_favorite_movies_from_keys, fav_keys)
 
-        # Cache the complete response, not just the TMDB candidate calls. The
-        # favorites are part of the key because they change personalized
-        # content scores. Sort them so the key is stable regardless of set
-        # iteration order.
         hybrid_cache_key = indexed_cache_key("hybrid-recommendations", {
             "tmdb_id": tmdb_id,
             "genres": genre_list,
@@ -3119,7 +3344,7 @@ async def get_hybrid_recommendations_endpoint(
         if cached_response is not None:
             logger.info("Returning cached hybrid recommendations")
             return RecommendationsResponse.model_validate(cached_response)
-        
+
         # Get hybrid recommendations
         hybrid_recs = await get_hybrid_recommendations(
             tmdb_id=tmdb_id,
@@ -3132,7 +3357,7 @@ async def get_hybrid_recommendations_endpoint(
             tmdb_weight=tmdb_weight,
             content_weight=content_weight
         )
-        
+
         # Convert to RecommendationsResponse format
         recommendations = []
         for rec in hybrid_recs:
@@ -3151,7 +3376,7 @@ async def get_hybrid_recommendations_endpoint(
                 "similarity_score": rec.get("hybrid_score", 0.0),
                 "match_reason": f"Hybrid: TMDB score {rec.get('tmdb_score', 0.0):.2f} + Content score {rec.get('content_score', 0.0):.2f}"
             })
-        
+
         based_on = {
             "tmdb_id": tmdb_id,
             "genres": genre_list,
@@ -3160,18 +3385,15 @@ async def get_hybrid_recommendations_endpoint(
             "weights": {"tmdb": tmdb_weight, "content": content_weight},
             "favorites_count": len(favorite_movies)
         }
-        
+
         response = RecommendationsResponse(
             recommendations=recommendations,
             based_on=based_on,
             total_available=len(hybrid_recs)
         )
-        # Hybrid scoring is personalized and relatively expensive, so keep
-        # the assembled response for 30 minutes. A changed favorites set or
-        # any changed request parameter produces a different key above.
         await cache_set(hybrid_cache_key, response.model_dump(), expire=1800)
         return response
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -3189,36 +3411,48 @@ async def get_discovery_recommendations(
     Get "Discovery" recommendations - movies outside usual preferences but highly rated.
     Surprises the user with hidden gems they might not have found otherwise.
     """
-    user_ip = request.client.host if request.client else "unknown"
-    
+    user_ip = get_client_ip(request)
+
     try:
         if not TMDB_API_KEY:
             raise HTTPException(status_code=503, detail="TMDB integration is not configured")
 
-        prefs = get_user_preferences(user_ip)
+        prefs = await async_get_user_preferences(user_ip)
         liked_genres = prefs.get("liked_genres", set())
-        viewed = prefs.get("viewed_movies", set())
+        viewed_normalized = {
+            (str(name).strip().lower(), year)
+            for name, year in prefs.get("viewed_movies", set())
+        }
 
-        # Use TMDB discover endpoint to find high-rated movies outside user's liked genres
-        params = {"api_key": TMDB_API_KEY, "sort_by": "vote_average.desc", "vote_count.gte": 200, "page": 1}
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            try:
-                resp = await client.get("https://api.themoviedb.org/3/discover/movie", params=params)
-            except Exception:
-                logger.exception("Failed to fetch TMDB discover")
-                raise HTTPException(status_code=502, detail="Failed to reach TMDB")
-        if resp.status_code != 200:
-            logger.warning("TMDB discover failed with status %s", resp.status_code)
-            raise HTTPException(status_code=502, detail="TMDB discover failed")
-        try:
-            raw = resp.json().get("results", [])
-        except ValueError:
-            raise HTTPException(status_code=502, detail="Invalid TMDB response")
+        # Use cached TMDB discover results to find high-rated movies outside user's liked genres
+        discover_cache_key = "tmdb_discovery_pool_v1"
+        raw = await cache_get(discover_cache_key)
+        if raw is None:
+            async def _fetch_discovery_pool():
+                params = {"api_key": TMDB_API_KEY, "sort_by": "vote_average.desc", "vote_count.gte": 200, "page": 1}
+                async with tmdb_client_session(timeout=10.0) as client:
+                    try:
+                        resp = await client.get("https://api.themoviedb.org/3/discover/movie", params=params)
+                    except Exception:
+                        logger.exception("Failed to fetch TMDB discover")
+                        raise HTTPException(status_code=502, detail="Failed to reach TMDB")
+                if resp.status_code != 200:
+                    logger.warning("TMDB discover failed with status %s", resp.status_code)
+                    raise HTTPException(status_code=502, detail="TMDB discover failed")
+                try:
+                    results = resp.json().get("results", [])
+                except ValueError:
+                    raise HTTPException(status_code=502, detail="Invalid TMDB response")
+                await cache_set(discover_cache_key, results, expire=3600)
+                return results
+
+            raw = await coalesced_tmdb_call(discover_cache_key, _fetch_discovery_pool)
 
         candidates = []
         for r in raw:
-            movie_key = (r.get('title'), int((r.get('release_date') or '0000')[:4]) if r.get('release_date') else 0)
-            if movie_key in viewed:
+            title = r.get('title') or ''
+            year = _parse_release_year(r.get('release_date'))
+            if (title.strip().lower(), year) in viewed_normalized:
                 continue
             # encourage different genres
             genres = set(TMDB_GENRES.get(g, '').lower() for g in r.get('genre_ids', []) if TMDB_GENRES.get(g))
@@ -3238,8 +3472,8 @@ async def get_discovery_recommendations(
                     reasons.append('New genre for you')
                 elif overlap == 1:
                     score += 10
-            box_office = 0
-            if rating >= 7.5 and box_office < 50:
+            vote_count = r.get('vote_count', 0) or 0
+            if rating >= 7.5 and vote_count < 1500:
                 score += 10
                 reasons.append('Hidden gem')
             if score >= 30:
@@ -3247,8 +3481,8 @@ async def get_discovery_recommendations(
                 candidates.append({
                     'movie': {
                         'id': r.get('id'),
-                        'name': r.get('title'),
-                        'year': int((r.get('release_date') or '0000')[:4]) if r.get('release_date') else 0,
+                        'name': title,
+                        'year': year,
                         'category': 'TMDB',
                         'genre': ", ".join([TMDB_GENRES.get(g, 'Movie') for g in r.get('genre_ids', [])]) if r.get('genre_ids') else 'Movie',
                         'box_office_millions': None,
@@ -3256,7 +3490,6 @@ async def get_discovery_recommendations(
                         'description': r.get('overview'),
                         'poster_url': f"https://image.tmdb.org/t/p/w500{r.get('poster_path')}" if r.get('poster_path') else None
                     },
-
                     'score': min(score, 100),
                     'reason': reason_str
                 })
